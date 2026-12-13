@@ -1,0 +1,27 @@
+{
+  "name": "ipp-fetch",
+  "version": "0.1.0-dev",
+  "description": "Zero-dependency TypeScript IPP/2.0 client over fetch",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p .",
+    "prepack": "npm run build",
+    "test": "tsc -p . && node --test",
+    "typecheck": "tsc -p . --noEmit"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.0"
+  }
+}
