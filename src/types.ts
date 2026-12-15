@@ -141,12 +141,14 @@ export interface IppAttributeGroupInput {
   readonly attributes: IppAttributesInput;
 }
 
+export type IppBinaryInput = ArrayBufferLike | ArrayBufferView;
+
 export interface IppRequestInput {
   readonly version?: IppVersion;
   readonly operation: number;
   readonly requestId?: number;
   readonly groups: readonly IppAttributeGroupInput[];
-  readonly data?: Uint8Array | ArrayBuffer | ArrayBufferView;
+  readonly data?: IppBinaryInput;
 }
 
 export interface IppResponseInput {
@@ -154,7 +156,7 @@ export interface IppResponseInput {
   readonly statusCode: number;
   readonly requestId?: number;
   readonly groups: readonly IppAttributeGroupInput[];
-  readonly data?: Uint8Array | ArrayBuffer | ArrayBufferView;
+  readonly data?: IppBinaryInput;
 }
 
 export type IppMessageInput = IppRequestInput | IppResponseInput;

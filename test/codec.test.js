@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { describe, it } from "node:test";
+import vm from "node:vm";
 import {
   DelimiterTag,
   IPP_ADMIN_DEFINE,
@@ -928,7 +929,14 @@ describe("round-trips for every IPP syntax", () => {
     assert.deepEqual(dvResp.data, Uint8Array.from([3, 4, 5]));
 
     // Strings (non-empty and empty) and non-binary objects throw TypeError.
-    for (const badData of ["%!PS\n", "", [1, 2, 3], null, { byteLength: 4 }]) {
+    for (const badData of [
+      "%!PS\n",
+      "",
+      [1, 2, 3],
+      null,
+      { byteLength: 4 },
+      { [Symbol.toStringTag]: "ArrayBuffer", byteLength: 4 },
+    ]) {
       assert.throws(
         () =>
           encodeRequest({
@@ -938,6 +946,150 @@ describe("round-trips for every IPP syntax", () => {
           }),
         TypeError,
       );
+    }
+  });
+
+  it("decodes ArrayBuffer, sliced ArrayBufferView, SharedArrayBuffer, and cross-realm buffers", () => {
+    const doc = Uint8Array.from([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37]);
+    const reqWire = encodeRequest({
+      operation: Operation.PrintJob,
+      requestId: 7,
+      groups: [
+        {
+          tag: DelimiterTag.OperationAttributes,
+          attributes: {
+            "attributes-charset": "utf-8",
+            "attributes-natural-language": "en-us",
+            "printer-uri": "ipp://192.168.1.10/ipp/print",
+          },
+        },
+      ],
+      data: doc,
+    });
+    const respWire = encodeResponse({
+      statusCode: StatusCode.SuccessfulOk,
+      requestId: 7,
+      groups: [
+        {
+          tag: DelimiterTag.OperationAttributes,
+          attributes: {
+            "attributes-charset": "utf-8",
+            "attributes-natural-language": "en-us",
+            "status-message": "successful-ok",
+          },
+        },
+      ],
+    });
+
+    // 1. Plain ArrayBuffer (e.g. await res.arrayBuffer())
+    const abCopy = respWire.slice().buffer;
+    assert.equal(decode(abCopy).code, StatusCode.SuccessfulOk);
+    assert.equal(decodeResponse(abCopy).statusCode, StatusCode.SuccessfulOk);
+    assert.equal(
+      decodeRequest(reqWire.slice().buffer).operation,
+      Operation.PrintJob,
+    );
+
+    // 2. Sliced DataView and typed array over exact byte range (with junk padding)
+    const padded = new Uint8Array(5 + reqWire.byteLength + 7);
+    padded.fill(0xee);
+    padded.set(reqWire, 5);
+    const dv = new DataView(padded.buffer, 5, reqWire.byteLength);
+    const decodedFromDv = decodeRequest(dv);
+    assert.equal(decodedFromDv.operation, Operation.PrintJob);
+    assert.equal(decodedFromDv.requestId, 7);
+    assert.deepEqual(decodedFromDv.data, doc);
+
+    // Sliced Int8Array over exact byte range
+    const i8 = new Int8Array(padded.buffer, 5, reqWire.byteLength);
+    assert.deepEqual(decodeRequest(i8).data, doc);
+
+    // 3. SharedArrayBuffer directly and via sliced DataView, for both decode and encode
+    const sab = new SharedArrayBuffer(respWire.byteLength);
+    new Uint8Array(sab).set(respWire);
+    const decodedFromSab = decodeResponse(sab);
+    assert.equal(decodedFromSab.statusCode, StatusCode.SuccessfulOk);
+    assert.deepEqual(
+      decodedFromSab.groups[0].attributes["status-message"],
+      ["successful-ok"],
+    );
+
+    const paddedSab = new SharedArrayBuffer(4 + reqWire.byteLength + 4);
+    new Uint8Array(paddedSab).fill(0xaa);
+    new Uint8Array(paddedSab, 4, reqWire.byteLength).set(reqWire);
+    const decodedFromSabView = decodeRequest(
+      new DataView(paddedSab, 4, reqWire.byteLength),
+    );
+    assert.deepEqual(decodedFromSabView.data, doc);
+
+    const sabDoc = new SharedArrayBuffer(doc.byteLength);
+    new Uint8Array(sabDoc).set(doc);
+    const encodedWithSab = encodeRequest({
+      operation: Operation.PrintJob,
+      groups: [],
+      data: sabDoc,
+    });
+    assert.deepEqual(decodeRequest(encodedWithSab).data, doc);
+
+    // 4. Cross-realm ArrayBuffer and cross-realm DataView (e.g. vm, Jest)
+    const otherAb = vm.runInNewContext(
+      `(() => {
+        const src = ${JSON.stringify(Array.from(respWire))};
+        const ab = new ArrayBuffer(src.length);
+        new Uint8Array(ab).set(src);
+        return ab;
+      })()`,
+    );
+    assert.equal(otherAb instanceof ArrayBuffer, false);
+    const decodedFromOtherAb = decodeResponse(otherAb);
+    assert.equal(decodedFromOtherAb.statusCode, StatusCode.SuccessfulOk);
+    assert.deepEqual(
+      decodedFromOtherAb.groups[0].attributes["status-message"],
+      ["successful-ok"],
+    );
+
+    const otherDataAb = vm.runInNewContext(
+      `(() => {
+        const src = ${JSON.stringify(Array.from(doc))};
+        const ab = new ArrayBuffer(src.length);
+        new Uint8Array(ab).set(src);
+        return ab;
+      })()`,
+    );
+    assert.equal(otherDataAb instanceof ArrayBuffer, false);
+    const encodedWithOtherAb = encodeRequest({
+      operation: Operation.PrintJob,
+      groups: [],
+      data: otherDataAb,
+    });
+    assert.deepEqual(decodeRequest(encodedWithOtherAb).data, doc);
+
+    const otherDv = vm.runInNewContext(
+      `(() => {
+        const src = ${JSON.stringify(Array.from(reqWire))};
+        const ab = new ArrayBuffer(3 + src.length + 3);
+        const u8 = new Uint8Array(ab);
+        u8.fill(0xff);
+        u8.set(src, 3);
+        return new DataView(ab, 3, src.length);
+      })()`,
+    );
+    assert.equal(otherDv instanceof DataView, false);
+    assert.deepEqual(decodeRequest(otherDv).data, doc);
+
+    // 5. Non-binary values throw TypeError (not IppDecodeError)
+    for (const bad of [
+      "not-bytes",
+      42,
+      null,
+      undefined,
+      [2, 0, 0, 0, 0, 0, 0, 1, 3],
+      { byteLength: 9 },
+      { [Symbol.toStringTag]: "ArrayBuffer", byteLength: 9 },
+    ]) {
+      assert.throws(() => decode(bad), TypeError);
+      assert.throws(() => decodeRequest(bad), TypeError);
+      assert.throws(() => decodeResponse(bad), TypeError);
     }
   });
 });

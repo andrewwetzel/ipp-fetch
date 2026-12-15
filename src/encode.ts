@@ -1,4 +1,5 @@
 import { getAttributeTag } from "./attributes.ts";
+import { toUint8Array } from "./binary.ts";
 import {
   DelimiterTag,
   ValueTag,
@@ -10,6 +11,7 @@ import {
   isOutOfBand,
   type IppAttributeInput,
   type IppAttributeSingleInput,
+  type IppBinaryInput,
   type IppCollectionInput,
   type IppMessageInput,
   type IppRange,
@@ -558,14 +560,7 @@ function normalizeAttributeValues(
 
 function normalizeData(data: unknown): Uint8Array | undefined {
   if (data === undefined) return undefined;
-  if (data instanceof Uint8Array) return data;
-  if (data instanceof ArrayBuffer) return new Uint8Array(data);
-  if (ArrayBuffer.isView(data)) {
-    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-  }
-  throw new TypeError(
-    "IPP message data must be a Uint8Array, ArrayBuffer, or ArrayBufferView",
-  );
+  return toUint8Array(data, "IPP message data");
 }
 
 function encodeMessage(
@@ -573,7 +568,7 @@ function encodeMessage(
   code: number,
   requestId: number,
   groups: readonly { readonly tag: number; readonly attributes: Record<string, IppAttributeInput | undefined> }[],
-  data: Uint8Array | ArrayBuffer | ArrayBufferView | undefined,
+  data: IppBinaryInput | undefined,
 ): Uint8Array {
   const payload = normalizeData(data);
   if (

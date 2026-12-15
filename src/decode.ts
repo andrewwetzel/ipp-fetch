@@ -1,3 +1,4 @@
+import { toUint8Array } from "./binary.ts";
 import {
   DelimiterTag,
   ValueTag,
@@ -8,6 +9,7 @@ import {
 import {
   IppDecodeError,
   outOfBand,
+  type IppBinaryInput,
   type IppDecodedAttributes,
   type IppDecodedCollection,
   type IppDecodedGroup,
@@ -359,13 +361,8 @@ function decodeValue(
  * - A malformed value of a known syntax decodes as `{ tag, raw }` without
  *   throwing, and any payload bytes on out-of-band tags are dropped.
  */
-export function decode(bytes: Uint8Array): IppDecodedMessage {
-  if (!(bytes instanceof Uint8Array)) {
-    throw new IppDecodeError("Expected Uint8Array input", 0);
-  }
-  // Normalize Uint8Array subclasses whose .slice() returns a view rather than
-  // a copy, so every .slice() allocates an independent Uint8Array.
-  bytes = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+export function decode(input: IppBinaryInput): IppDecodedMessage {
+  const bytes = toUint8Array(input, "IPP message input");
   if (bytes.byteLength < 8) {
     throw new IppDecodeError(
       `Truncated IPP header: expected at least 8 bytes, got ${bytes.byteLength}`,
@@ -480,8 +477,8 @@ export function decode(bytes: Uint8Array): IppDecodedMessage {
   };
 }
 
-export function decodeResponse(bytes: Uint8Array): IppDecodedResponse {
-  const msg = decode(bytes);
+export function decodeResponse(input: IppBinaryInput): IppDecodedResponse {
+  const msg = decode(input);
   return {
     version: msg.version,
     statusCode: msg.code,
@@ -491,8 +488,8 @@ export function decodeResponse(bytes: Uint8Array): IppDecodedResponse {
   };
 }
 
-export function decodeRequest(bytes: Uint8Array): IppDecodedRequest {
-  const msg = decode(bytes);
+export function decodeRequest(input: IppBinaryInput): IppDecodedRequest {
+  const msg = decode(input);
   return {
     version: msg.version,
     operation: msg.code,
