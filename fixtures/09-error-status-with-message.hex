@@ -1,0 +1,31 @@
+# Hand-written IPP/2.0 error response (0x040a client-error-document-format-not-supported)
+# with status-message, detailed-status-message (textWithLanguage), and unsupported-attributes.
+
+# Header: IPP 2.0, status 0x040a, request-id 9
+02 00 04 0a 00 00 00 09
+
+# operation-attributes-tag (0x01)
+01
+# charset "attributes-charset" (18) = "utf-8" (5)
+47 00 12 61 74 74 72 69 62 75 74 65 73 2d 63 68 61 72 73 65 74
+   00 05 75 74 66 2d 38
+# naturalLanguage "attributes-natural-language" (27) = "en-us" (5)
+48 00 1b 61 74 74 72 69 62 75 74 65 73 2d 6e 61 74 75 72 61 6c 2d 6c 61 6e 67 75 61 67 65
+   00 05 65 6e 2d 75 73
+# textWithoutLanguage "status-message" (14 = 0x0e) = "Unsupported document-format \"image/tiff\"" (40 = 0x28)
+41 00 0e 73 74 61 74 75 73 2d 6d 65 73 73 61 67 65
+   00 28 55 6e 73 75 70 70 6f 72 74 65 64 20 64 6f 63 75 6d 65 6e 74 2d 66 6f 72 6d 61 74 20 22 69 6d 61 67 65 2f 74 69 66 66 22
+# textWithLanguage "detailed-status-message" (23 = 0x17): lang="en-us" (5), value="Send PDF or PWG Raster" (22 = 0x16), total=31 (0x1f)
+35 00 17 64 65 74 61 69 6c 65 64 2d 73 74 61 74 75 73 2d 6d 65 73 73 61 67 65
+   00 1f
+   00 05 65 6e 2d 75 73
+   00 16 53 65 6e 64 20 50 44 46 20 6f 72 20 50 57 47 20 52 61 73 74 65 72
+
+# unsupported-attributes-tag (0x05)
+05
+# mimeMediaType "document-format" (15 = 0x0f) = "image/tiff" (10 = 0x0a)
+49 00 0f 64 6f 63 75 6d 65 6e 74 2d 66 6f 72 6d 61 74
+   00 0a 69 6d 61 67 65 2f 74 69 66 66
+
+# end-of-attributes-tag (0x03)
+03

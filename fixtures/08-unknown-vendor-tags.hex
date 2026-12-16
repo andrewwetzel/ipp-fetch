@@ -1,0 +1,43 @@
+# Hand-written IPP/2.0 response with unknown vendor value tags (0x5e, 0x6a,
+# 0x7f extension tag, and unassigned 0x14) at top level and inside a collection.
+
+# Header: IPP 2.0, status 0x0000 (successful-ok), request-id 8
+02 00 00 00 00 00 00 08
+
+# operation-attributes-tag (0x01)
+01
+# charset "attributes-charset" (18) = "utf-8" (5)
+47 00 12 61 74 74 72 69 62 75 74 65 73 2d 63 68 61 72 73 65 74
+   00 05 75 74 66 2d 38
+# naturalLanguage "attributes-natural-language" (27) = "en-us" (5)
+48 00 1b 61 74 74 72 69 62 75 74 65 73 2d 6e 61 74 75 72 61 6c 2d 6c 61 6e 67 75 61 67 65
+   00 05 65 6e 2d 75 73
+
+# printer-attributes-tag (0x04)
+04
+# nameWithoutLanguage "printer-name" (12 = 0x0c) = "vendor-mfp" (10 = 0x0a)
+42 00 0c 70 72 69 6e 74 65 72 2d 6e 61 6d 65
+   00 0a 76 65 6e 64 6f 72 2d 6d 66 70
+# unknown vendor tag 0x5e: "x-vendor-blob" (13 = 0x0d) = [00 80 fe ff ca fe] (6)
+5e 00 0d 78 2d 76 65 6e 64 6f 72 2d 62 6c 6f 62
+   00 06 00 80 fe ff ca fe
+# unknown vendor tag 0x6a: "x-vendor-empty" (14 = 0x0e) = [] (0)
+6a 00 0e 78 2d 76 65 6e 64 6f 72 2d 65 6d 70 74 79
+   00 00
+# extension tag 0x7f: "x-ext-syntax" (12 = 0x0c) = [00 00 01 02 77 78] (6)
+7f 00 0c 78 2d 65 78 74 2d 73 79 6e 74 61 78
+   00 06 00 00 01 02 77 78
+# unassigned OOB-range tag 0x14: "x-reserved-14" (13 = 0x0d) = [aa bb] (2)
+14 00 0d 78 2d 72 65 73 65 72 76 65 64 2d 31 34
+   00 02 aa bb
+# begCollection "x-vendor-col" (12 = 0x0c) containing unknown tag 0x5f
+34 00 0c 78 2d 76 65 6e 64 6f 72 2d 63 6f 6c 00 00
+   # memberAttrName "vendor-token" (12 = 0x0c)
+   4a 00 00 00 0c 76 65 6e 64 6f 72 2d 74 6f 6b 65 6e
+   # unknown tag 0x5f = [01 02 03 04] (4)
+   5f 00 00 00 04 01 02 03 04
+   # endCollection
+   37 00 00 00 00
+
+# end-of-attributes-tag (0x03)
+03

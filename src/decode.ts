@@ -19,7 +19,7 @@ import {
   type IppDecodedValue,
 } from "./types.ts";
 
-const utf8Decoder = new TextDecoder("utf-8");
+const utf8Decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 const MAX_COLLECTION_DEPTH = 32;
 
 interface Cursor {
@@ -124,21 +124,10 @@ function decodeDateTime(
     return { tag: ValueTag.DateTime, raw: valueBytes.slice() };
   }
 
-  // RFC 2579 month is 1..12 while JS Date UTC month is 0..11.
-  let localAsUtcMs = Date.UTC(
-    year,
-    month - 1,
-    day,
-    hour,
-    minute,
-    second,
-    deciSecond * 100,
-  );
-  if (year < 100) {
-    const tmp = new Date(localAsUtcMs);
-    tmp.setUTCFullYear(year);
-    localAsUtcMs = tmp.getTime();
-  }
+  // Build the instant from the checked date itself so years 0..99 do not go
+  // through Date.UTC's 1900..1999 mapping (where 1900 is not a leap year).
+  calCheck.setUTCHours(hour, minute, second, deciSecond * 100);
+  const localAsUtcMs = calCheck.getTime();
 
   // Local time = UTC + offset, so UTC = local - offset.
   const sign = direction === 0x2b ? 1 : -1;

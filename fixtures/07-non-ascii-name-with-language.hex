@@ -1,0 +1,50 @@
+# Hand-written IPP/2.0 response with nameWithLanguage (0x36) and
+# textWithLanguage (0x35) across Japanese, Greek, Arabic, Traditional Chinese,
+# and a non-ASCII language tag itself.
+
+# Header: IPP 2.0, status 0x0000 (successful-ok), request-id 7
+02 00 00 00 00 00 00 07
+
+# operation-attributes-tag (0x01)
+01
+# charset "attributes-charset" (18) = "utf-8" (5)
+47 00 12 61 74 74 72 69 62 75 74 65 73 2d 63 68 61 72 73 65 74
+   00 05 75 74 66 2d 38
+# naturalLanguage "attributes-natural-language" (27) = "ja-jp" (5)
+48 00 1b 61 74 74 72 69 62 75 74 65 73 2d 6e 61 74 75 72 61 6c 2d 6c 61 6e 67 75 61 67 65
+   00 05 6a 61 2d 6a 70
+
+# printer-attributes-tag (0x04)
+04
+# nameWithLanguage "printer-name" (12 = 0x0c): lang="ja-jp" (5), value="オフィス・レーザー" (27 = 0x1b), total=36 (0x24)
+36 00 0c 70 72 69 6e 74 65 72 2d 6e 61 6d 65
+   00 24
+   00 05 6a 61 2d 6a 70
+   00 1b e3 82 aa e3 83 95 e3 82 a3 e3 82 b9 e3 83 bb e3 83 ac e3 83 bc e3 82 b6 e3 83 bc
+
+# nameWithLanguage "job-name" (8 = 0x08): lang="el-gr" (5), value="Αναφορά" (14 = 0x0e), total=23 (0x17)
+36 00 08 6a 6f 62 2d 6e 61 6d 65
+   00 17
+   00 05 65 6c 2d 67 72
+   00 0e ce 91 ce bd ce b1 cf 86 ce bf cf 81 ce ac
+
+# textWithLanguage "printer-location" (16 = 0x10): lang="ar-sa" (5), value="الطابق" (12 = 0x0c), total=21 (0x15)
+35 00 10 70 72 69 6e 74 65 72 2d 6c 6f 63 61 74 69 6f 6e
+   00 15
+   00 05 61 72 2d 73 61
+   00 0c d8 a7 d9 84 d8 b7 d8 a7 d8 a8 d9 82
+
+# nameWithLanguage "document-name" (13 = 0x0d): lang="zh-hant" (7), value="中文印表機" (15 = 0x0f), total=26 (0x1a)
+36 00 0d 64 6f 63 75 6d 65 6e 74 2d 6e 61 6d 65
+   00 1a
+   00 07 7a 68 2d 68 61 6e 74
+   00 0f e4 b8 ad e6 96 87 e5 8d b0 e8 a1 a8 e6 a9 9f
+
+# nameWithLanguage "x-localized-label" (17 = 0x11): lang="日本語" (9), value="ラベル" (9), total=22 (0x16)
+36 00 11 78 2d 6c 6f 63 61 6c 69 7a 65 64 2d 6c 61 62 65 6c
+   00 16
+   00 09 e6 97 a5 e6 9c ac e8 aa 9e
+   00 09 e3 83 a9 e3 83 99 e3 83 ab
+
+# end-of-attributes-tag (0x03)
+03

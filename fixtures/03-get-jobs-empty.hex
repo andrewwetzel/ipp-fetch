@@ -1,0 +1,17 @@
+# Hand-written IPP/2.0 Get-Jobs response with 0 jobs.
+# Modeled after an idle office printer returning an empty queue.
+
+# Header: IPP 2.0, status 0x0000 (successful-ok), request-id 3
+02 00 00 00 00 00 00 03
+
+# operation-attributes-tag (0x01)
+01
+# charset "attributes-charset" (18) = "utf-8" (5)
+47 00 12 61 74 74 72 69 62 75 74 65 73 2d 63 68 61 72 73 65 74
+   00 05 75 74 66 2d 38
+# naturalLanguage "attributes-natural-language" (27) = "en-us" (5)
+48 00 1b 61 74 74 72 69 62 75 74 65 73 2d 6e 61 74 75 72 61 6c 2d 6c 61 6e 67 75 61 67 65
+   00 05 65 6e 2d 75 73
+
+# end-of-attributes-tag (0x03)
+03

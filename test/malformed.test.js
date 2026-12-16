@@ -246,6 +246,53 @@ describe("malformed and truncated IPP buffers", () => {
       "2024-02-29T00:00:00.000Z",
     );
 
+    // Year 0 is a leap year in the proleptic Gregorian calendar; 0000-02-29 must
+    // decode directly without rolling over to 0000-03-01 via Date.UTC (1900).
+    const yearZeroLeapDay = decode(
+      Uint8Array.from([
+        2, 0, 0, 0, 0, 0, 0, 1,
+        0x01,
+        ValueTag.DateTime, 0, 1, 0x61, 0, 11,
+        0x00, 0x00, 2, 29, 12, 0, 0, 0, 0x2b, 0, 0,
+        0x03,
+      ]),
+    );
+    assert.equal(
+      yearZeroLeapDay.groups[0].attributes["a"][0].toISOString(),
+      "0000-02-29T12:00:00.000Z",
+    );
+
+    // Year 1 is not a leap year; 0001-02-29 must fall back to { tag, raw }.
+    const yearOneBadLeapBytes = Uint8Array.from([
+      0x00, 0x01, 2, 29, 12, 0, 0, 0, 0x2b, 0, 0,
+    ]);
+    const yearOneBadLeap = decode(
+      Uint8Array.from([
+        2, 0, 0, 0, 0, 0, 0, 1,
+        0x01,
+        ValueTag.DateTime, 0, 1, 0x61, 0, 11, ...yearOneBadLeapBytes,
+        0x03,
+      ]),
+    );
+    assert.deepEqual(yearOneBadLeap.groups[0].attributes["a"], [
+      { tag: ValueTag.DateTime, raw: yearOneBadLeapBytes },
+    ]);
+
+    // Leading UTF-8 BOM (0xEF 0xBB 0xBF / U+FEFF) must not be stripped from
+    // string values or attribute names (a 3-byte BOM name must not become "").
+    const bomWire = Uint8Array.from([
+      2, 0, 0, 0, 0, 0, 0, 1,
+      0x01,
+      ValueTag.TextWithoutLanguage,
+      0, 3, 0xef, 0xbb, 0xbf,
+      0, 6, 0xef, 0xbb, 0xbf, 0x61, 0x62, 0x63,
+      0x03,
+    ]);
+    const bomDecoded = decode(bomWire);
+    assert.deepEqual(bomDecoded.groups[0].attributes["\uFEFF"], [
+      "\uFEFFabc",
+    ]);
+
     // Boolean other than 0 or 1, and boolean of wrong length -> { tag, raw }.
     const badBool = decode(
       Uint8Array.from([
