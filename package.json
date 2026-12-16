@@ -18,7 +18,7 @@
   "scripts": {
     "build": "tsc -p .",
     "prepack": "npm run build",
-    "test": "tsc -p . && node --test",
+    "test": "tsc -p . && node --test 'test/*.test.js'",
     "typecheck": "tsc -p . --noEmit"
   },
   "devDependencies": {

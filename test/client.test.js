@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import http from "node:http";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -18,87 +17,16 @@ import {
   encodeResponse,
   getGroups,
 } from "ipp-fetch";
+import {
+  filterJobAttributes,
+  okOpGroup,
+  sendIpp,
+  withMockServer,
+} from "./support/mock-printer.js";
 
 const PDF_BYTES = new TextEncoder().encode(
   "%PDF-1.7\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n",
 );
-
-async function readHttpBody(req) {
-  const chunks = [];
-  let total = 0;
-  for await (const chunk of req) {
-    const u8 = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-    chunks.push(u8);
-    total += u8.byteLength;
-  }
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    out.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return out;
-}
-
-function sendIpp(res, responseInput, httpStatus = 200) {
-  const wire = encodeResponse(responseInput);
-  res.writeHead(httpStatus, {
-    "Content-Type": "application/ipp",
-    "Content-Length": String(wire.byteLength),
-  });
-  res.end(wire);
-}
-
-async function withMockServer(handler, fn) {
-  const server = http.createServer(async (req, res) => {
-    try {
-      const rawBody = await readHttpBody(req);
-      await handler(req, res, rawBody);
-    } catch (err) {
-      if (!res.headersSent) {
-        res.writeHead(500, { "Content-Type": "text/plain" });
-      }
-      res.end(String(err));
-    }
-  });
-
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const address = server.address();
-  const port = address.port;
-  const baseHttpUrl = `http://127.0.0.1:${port}`;
-
-  try {
-    return await fn({ port, baseHttpUrl, server });
-  } finally {
-    server.closeAllConnections?.();
-    await new Promise((resolve) => server.close(resolve));
-  }
-}
-
-function okOpGroup(message = "successful-ok") {
-  return {
-    tag: DelimiterTag.OperationAttributes,
-    attributes: {
-      "attributes-charset": "utf-8",
-      "attributes-natural-language": "en-us",
-      "status-message": message,
-    },
-  };
-}
-
-function filterJobAttributes(attrs, requested) {
-  // RFC 8011 §4.2.6.1: omitting requested-attributes returns only job-id and job-uri.
-  const allowed =
-    requested && requested.length > 0
-      ? new Set(requested)
-      : new Set(["job-id", "job-uri"]);
-  if (allowed.has("all")) return attrs;
-  const out = {};
-  for (const [k, v] of Object.entries(attrs)) {
-    if (allowed.has(k)) out[k] = v;
-  }
-  return out;
-}
 
 describe("Printer operations against mock IPP server", () => {
   it("three-line example prints a PDF against the mock server", async () => {
