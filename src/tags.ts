@@ -88,7 +88,7 @@ export const OUT_OF_BAND_NAMES: Readonly<Record<OutOfBandTag, OutOfBandName>> =
     [ValueTag.AdminDefine]: "admin-define",
   };
 
-export const DELIMITER_TAG_NAMES: Readonly<Record<number, string>> = {
+const DELIMITER_TAG_NAMES: Readonly<Record<number, string>> = {
   [DelimiterTag.OperationAttributes]: "operation-attributes-tag",
   [DelimiterTag.JobAttributes]: "job-attributes-tag",
   [DelimiterTag.EndOfAttributes]: "end-of-attributes-tag",
@@ -102,7 +102,7 @@ export const DELIMITER_TAG_NAMES: Readonly<Record<number, string>> = {
   [DelimiterTag.SystemAttributes]: "system-attributes-tag",
 };
 
-export const VALUE_TAG_NAMES: Readonly<Record<number, string>> = {
+const VALUE_TAG_NAMES: Readonly<Record<number, string>> = {
   [ValueTag.Unsupported]: "unsupported",
   [ValueTag.Default]: "default",
   [ValueTag.Unknown]: "unknown",
@@ -132,6 +132,11 @@ export const VALUE_TAG_NAMES: Readonly<Record<number, string>> = {
   [ValueTag.MemberAttrName]: "memberAttrName",
   [ValueTag.Extension]: "extension",
 };
+
+/** Charsets whose text the codec reads and writes as UTF-8. ASCII is a subset. */
+export function isUtf8Charset(charset: string): boolean {
+  return /^(utf-8|us-ascii)$/i.test(charset);
+}
 
 export function isDelimiterTag(tag: number): boolean {
   return tag >= 0x01 && tag <= 0x0f;

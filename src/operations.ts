@@ -30,7 +30,7 @@ export const Operation = {
 
 export type Operation = (typeof Operation)[keyof typeof Operation];
 
-export const OPERATION_NAMES: Readonly<Record<number, string>> = {
+const OPERATION_NAMES: Readonly<Record<number, string>> = {
   [Operation.PrintJob]: "Print-Job",
   [Operation.PrintUri]: "Print-URI",
   [Operation.ValidateJob]: "Validate-Job",
@@ -123,89 +123,13 @@ export const StatusCode = {
 
 export type StatusCode = (typeof StatusCode)[keyof typeof StatusCode];
 
-export const STATUS_NAMES: Readonly<Record<number, string>> = {
-  [StatusCode.SuccessfulOk]: "successful-ok",
-  [StatusCode.SuccessfulOkIgnoredOrSubstitutedAttributes]:
-    "successful-ok-ignored-or-substituted-attributes",
-  [StatusCode.SuccessfulOkConflictingAttributes]:
-    "successful-ok-conflicting-attributes",
-  [StatusCode.SuccessfulOkIgnoredSubscriptions]:
-    "successful-ok-ignored-subscriptions",
-  [StatusCode.SuccessfulOkTooManyEvents]: "successful-ok-too-many-events",
-  [StatusCode.SuccessfulOkEventsComplete]: "successful-ok-events-complete",
-
-  [StatusCode.RedirectionOtherSite]: "redirection-other-site",
-
-  [StatusCode.ClientErrorBadRequest]: "client-error-bad-request",
-  [StatusCode.ClientErrorForbidden]: "client-error-forbidden",
-  [StatusCode.ClientErrorNotAuthenticated]: "client-error-not-authenticated",
-  [StatusCode.ClientErrorNotAuthorized]: "client-error-not-authorized",
-  [StatusCode.ClientErrorNotPossible]: "client-error-not-possible",
-  [StatusCode.ClientErrorTimeout]: "client-error-timeout",
-  [StatusCode.ClientErrorNotFound]: "client-error-not-found",
-  [StatusCode.ClientErrorGone]: "client-error-gone",
-  [StatusCode.ClientErrorRequestEntityTooLarge]:
-    "client-error-request-entity-too-large",
-  [StatusCode.ClientErrorRequestValueTooLong]:
-    "client-error-request-value-too-long",
-  [StatusCode.ClientErrorDocumentFormatNotSupported]:
-    "client-error-document-format-not-supported",
-  [StatusCode.ClientErrorAttributesOrValuesNotSupported]:
-    "client-error-attributes-or-values-not-supported",
-  [StatusCode.ClientErrorUriSchemeNotSupported]:
-    "client-error-uri-scheme-not-supported",
-  [StatusCode.ClientErrorCharsetNotSupported]:
-    "client-error-charset-not-supported",
-  [StatusCode.ClientErrorConflictingAttributes]:
-    "client-error-conflicting-attributes",
-  [StatusCode.ClientErrorCompressionNotSupported]:
-    "client-error-compression-not-supported",
-  [StatusCode.ClientErrorCompressionError]: "client-error-compression-error",
-  [StatusCode.ClientErrorDocumentFormatError]:
-    "client-error-document-format-error",
-  [StatusCode.ClientErrorDocumentAccessError]:
-    "client-error-document-access-error",
-  [StatusCode.ClientErrorAttributesNotSettable]:
-    "client-error-attributes-not-settable",
-  [StatusCode.ClientErrorIgnoredAllSubscriptions]:
-    "client-error-ignored-all-subscriptions",
-  [StatusCode.ClientErrorTooManySubscriptions]:
-    "client-error-too-many-subscriptions",
-  [StatusCode.ClientErrorDocumentPasswordError]:
-    "client-error-document-password-error",
-  [StatusCode.ClientErrorDocumentPermissionError]:
-    "client-error-document-permission-error",
-  [StatusCode.ClientErrorDocumentSecurityError]:
-    "client-error-document-security-error",
-  [StatusCode.ClientErrorDocumentUnprintableError]:
-    "client-error-document-unprintable-error",
-  [StatusCode.ClientErrorAccountInfoNeeded]: "client-error-account-info-needed",
-  [StatusCode.ClientErrorAccountClosed]: "client-error-account-closed",
-  [StatusCode.ClientErrorAccountLimitReached]:
-    "client-error-account-limit-reached",
-  [StatusCode.ClientErrorAccountAuthorizationFailed]:
-    "client-error-account-authorization-failed",
-  [StatusCode.ClientErrorNotFetchable]: "client-error-not-fetchable",
-
-  [StatusCode.ServerErrorInternalError]: "server-error-internal-error",
-  [StatusCode.ServerErrorOperationNotSupported]:
-    "server-error-operation-not-supported",
-  [StatusCode.ServerErrorServiceUnavailable]:
-    "server-error-service-unavailable",
-  [StatusCode.ServerErrorVersionNotSupported]:
-    "server-error-version-not-supported",
-  [StatusCode.ServerErrorDeviceError]: "server-error-device-error",
-  [StatusCode.ServerErrorTemporaryError]: "server-error-temporary-error",
-  [StatusCode.ServerErrorNotAcceptingJobs]: "server-error-not-accepting-jobs",
-  [StatusCode.ServerErrorBusy]: "server-error-busy",
-  [StatusCode.ServerErrorJobCanceled]: "server-error-job-canceled",
-  [StatusCode.ServerErrorMultipleDocumentJobsNotSupported]:
-    "server-error-multiple-document-jobs-not-supported",
-  [StatusCode.ServerErrorPrinterIsDeactivated]:
-    "server-error-printer-is-deactivated",
-  [StatusCode.ServerErrorTooManyJobs]: "server-error-too-many-jobs",
-  [StatusCode.ServerErrorTooManyDocuments]: "server-error-too-many-documents",
-};
+/** Each code's IANA name, which is its key above in kebab case. */
+const STATUS_NAMES: Readonly<Record<number, string>> = Object.fromEntries(
+  Object.entries(StatusCode).map(([key, code]) => [
+    code,
+    key.replace(/\B[A-Z]/g, "-$&").toLowerCase(),
+  ]),
+);
 
 export function statusName(code: number): string {
   return STATUS_NAMES[code] ?? `0x${code.toString(16).padStart(4, "0")}`;

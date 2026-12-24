@@ -796,7 +796,8 @@ describe("Printer operations against mock IPP server", () => {
     await withMockServer(
       (_req, res, rawBody) => {
         const decoded = decodeRequest(rawBody);
-        received.push(decoded);
+        // A stream is preceded by Validate-Job; only the print jobs count here.
+        if (decoded.operation === Operation.PrintJob) received.push(decoded);
         sendIpp(res, {
           requestId: decoded.requestId,
           statusCode: StatusCode.SuccessfulOk,
@@ -1872,10 +1873,11 @@ describe("Printer URL mapping, auth, headers, and transport", () => {
       const withoutComments = content
         .replace(/\/\*[\s\S]*?\*\//g, "")
         .replace(/\/\/[^\n]*/g, "");
-      // Exclude the PrinterOptions property key `readonly fetch?:` while still
-      // checking the type expression after the colon.
+      // Exclude the property keys `readonly fetch?:` and `Request:` (looked up on
+      // globalThis, so it needn't exist) while still checking the type
+      // expression after the colon.
       const typeSurface = withoutComments.replace(
-        /\b(?:readonly\s+)?fetch\??\s*:/g,
+        /\b(?:readonly\s+)?(?:fetch|Request)\??\s*:/g,
         ":",
       );
       const matches = typeSurface.match(forbidden) ?? [];

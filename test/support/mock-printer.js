@@ -284,6 +284,8 @@ export class MockPrinter {
     this.makeAndModel = options.makeAndModel ?? "Mock Printer 2000";
     this.location = options.location ?? "Test Bench";
     this.supportedVersions = [...(options.supportedVersions ?? ["1.1", "2.0"])];
+    // Some older printers refuse an IPP version with an HTTP error, not 0x0503.
+    this.unsupportedVersionHttpStatus = options.unsupportedVersionHttpStatus ?? null;
     this.documentFormatsSupported = [
       ...(options.documentFormatsSupported ?? DEFAULT_DOCUMENT_FORMATS),
     ];
@@ -636,6 +638,18 @@ export class MockPrinter {
           "Content-Type": "text/plain",
         });
         res.end("IPP requires Content-Type: application/ipp");
+        return;
+      }
+
+      if (
+        decoded &&
+        this.unsupportedVersionHttpStatus !== null &&
+        !this.resolveResponseVersion(decoded.version)
+      ) {
+        res.writeHead(this.unsupportedVersionHttpStatus, {
+          "Content-Type": "text/plain",
+        });
+        res.end("Bad request");
         return;
       }
 

@@ -876,7 +876,11 @@ function genMessage(rng) {
       const expVals = [];
       for (let j = 0; j < count; j++) {
         if (regTag !== undefined) {
-          const val = genValueForRegisteredTag(regTag, rng, 0);
+          // The first group's charset is the message's, which is always UTF-8.
+          const val =
+            g === 0 && name === "attributes-charset"
+              ? rng.pick(["utf-8", "us-ascii"])
+              : genValueForRegisteredTag(regTag, rng, 0);
           if (regTag === ValueTag.BegCollection && val && typeof val === "object" && "input" in val && "expected" in val) {
             inVals.push(val.input);
             expVals.push(val.expected);

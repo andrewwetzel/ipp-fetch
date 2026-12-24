@@ -6,6 +6,7 @@ import {
   isCharacterStringTag,
   isDelimiterTag,
   isOutOfBandTag,
+  isUtf8Charset,
 } from "./tags.ts";
 import {
   isOutOfBand,
@@ -77,8 +78,36 @@ class ByteWriter {
     this.pos += bytes.byteLength;
   }
 
-  finish(): Uint8Array {
-    return this.buf.slice(0, this.pos);
+  /** Write a 16-bit byte length, then `text` as UTF-8, straight into the buffer. */
+  writeString16(text: string, attrName: string, part: string): void {
+    // UTF-8 never takes fewer bytes than the string has UTF-16 units, nor more
+    // than three per unit, so this rejects early and reserves enough.
+    if (text.length > MAX_INT16_LENGTH) {
+      assertLength16(utf8Encoder.encode(text).byteLength, attrName, part);
+    }
+    this.ensure(2 + text.length * 3);
+    const start = this.pos + 2;
+    let end = start;
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      if (code > 0x7f) {
+        end =
+          start + utf8Encoder.encodeInto(text, this.buf.subarray(start)).written;
+        break;
+      }
+      this.buf[end++] = code;
+    }
+    assertLength16(end - start, attrName, part);
+    this.view.setUint16(this.pos, end - start, false);
+    this.pos = end;
+  }
+
+  /** The bytes written so far, then `tail`, in one array of exactly that size. */
+  finish(tail?: Uint8Array): Uint8Array {
+    const out = new Uint8Array(this.pos + (tail?.byteLength ?? 0));
+    out.set(this.buf.subarray(0, this.pos));
+    if (tail !== undefined) out.set(tail, this.pos);
+    return out;
   }
 }
 
@@ -147,22 +176,24 @@ function isIppTextWithLanguage(value: unknown): value is IppTextWithLanguage {
   );
 }
 
-function assertInt32(value: unknown, context: string): number {
+function assertInt32(value: unknown, attrName: string, part = ""): number {
   if (
     typeof value !== "number" ||
     !Number.isInteger(value) ||
     value < MIN_INT32 ||
     value > MAX_INT32
   ) {
-    throw new TypeError(`${context}: expected 32-bit signed integer`);
+    throw new TypeError(
+      `Attribute "${attrName}"${part}: expected 32-bit signed integer`,
+    );
   }
   return value;
 }
 
-function assertLength16(length: number, context: string): void {
+function assertLength16(length: number, attrName: string, part: string): void {
   if (length < 0 || length > MAX_INT16_LENGTH) {
     throw new RangeError(
-      `${context}: byte length ${length} exceeds IPP maximum (${MAX_INT16_LENGTH})`,
+      `Attribute "${attrName}" ${part}: byte length ${length} exceeds IPP maximum (${MAX_INT16_LENGTH})`,
     );
   }
 }
@@ -216,19 +247,8 @@ function resolveTagForUntagged(
   return registered;
 }
 
-function writeAttributeName(
-  writer: ByteWriter,
-  wireName: string,
-  context: string,
-): void {
-  if (wireName.length === 0) {
-    writer.writeUint16(0);
-    return;
-  }
-  const nameBytes = utf8Encoder.encode(wireName);
-  assertLength16(nameBytes.byteLength, context);
-  writer.writeUint16(nameBytes.byteLength);
-  writer.writeBytes(nameBytes);
+function writeAttributeName(writer: ByteWriter, wireName: string): void {
+  writer.writeString16(wireName, wireName, "name");
 }
 
 function writeTaggedRecord(
@@ -252,7 +272,7 @@ function writeTaggedRecord(
       );
     }
     writer.writeUint8(tag);
-    writeAttributeName(writer, wireName, `Attribute "${attrName}" name`);
+    writeAttributeName(writer, wireName);
     writer.writeUint16(0);
     return;
   }
@@ -275,7 +295,7 @@ function writeTaggedRecord(
       );
     }
     writer.writeUint8(ValueTag.BegCollection);
-    writeAttributeName(writer, wireName, `Attribute "${attrName}" name`);
+    writeAttributeName(writer, wireName);
     writer.writeUint16(0);
 
     writeCollectionMembers(writer, value as IppCollectionInput, depth + 1);
@@ -287,9 +307,9 @@ function writeTaggedRecord(
   }
 
   if (tag === ValueTag.Integer || tag === ValueTag.Enum) {
-    const n = assertInt32(value, `Attribute "${attrName}"`);
+    const n = assertInt32(value, attrName);
     writer.writeUint8(tag);
-    writeAttributeName(writer, wireName, `Attribute "${attrName}" name`);
+    writeAttributeName(writer, wireName);
     writer.writeUint16(4);
     writer.writeInt32(n);
     return;
@@ -300,7 +320,7 @@ function writeTaggedRecord(
       throw new TypeError(`Attribute "${attrName}": expected boolean`);
     }
     writer.writeUint8(ValueTag.Boolean);
-    writeAttributeName(writer, wireName, `Attribute "${attrName}" name`);
+    writeAttributeName(writer, wireName);
     writer.writeUint16(1);
     writer.writeUint8(value ? 1 : 0);
     return;
@@ -312,9 +332,9 @@ function writeTaggedRecord(
         `Attribute "${attrName}": expected Uint8Array for octetString`,
       );
     }
-    assertLength16(value.byteLength, `Attribute "${attrName}" value`);
+    assertLength16(value.byteLength, attrName, "value");
     writer.writeUint8(ValueTag.OctetString);
-    writeAttributeName(writer, wireName, `Attribute "${attrName}" name`);
+    writeAttributeName(writer, wireName);
     writer.writeUint16(value.byteLength);
     writer.writeBytes(value);
     return;
@@ -331,7 +351,7 @@ function writeTaggedRecord(
       );
     }
     writer.writeUint8(ValueTag.DateTime);
-    writeAttributeName(writer, wireName, `Attribute "${attrName}" name`);
+    writeAttributeName(writer, wireName);
     writer.writeUint16(11);
     writer.writeUint16(year);
     writer.writeUint8(value.getUTCMonth() + 1); // RFC 2579 month is 1..12
@@ -352,8 +372,8 @@ function writeTaggedRecord(
         `Attribute "${attrName}": expected resolution { x, y, units: "dpi" | "dpcm" }`,
       );
     }
-    const x = assertInt32(value.x, `Attribute "${attrName}".x`);
-    const y = assertInt32(value.y, `Attribute "${attrName}".y`);
+    const x = assertInt32(value.x, attrName, ".x");
+    const y = assertInt32(value.y, attrName, ".y");
     if (x <= 0 || y <= 0) {
       throw new RangeError(
         `Attribute "${attrName}": resolution x and y must be positive integers`,
@@ -361,7 +381,7 @@ function writeTaggedRecord(
     }
     const unitCode = value.units === "dpi" ? 3 : 4;
     writer.writeUint8(ValueTag.Resolution);
-    writeAttributeName(writer, wireName, `Attribute "${attrName}" name`);
+    writeAttributeName(writer, wireName);
     writer.writeUint16(9);
     writer.writeInt32(x);
     writer.writeInt32(y);
@@ -375,10 +395,10 @@ function writeTaggedRecord(
         `Attribute "${attrName}": expected rangeOfInteger { min, max }`,
       );
     }
-    const min = assertInt32(value.min, `Attribute "${attrName}".min`);
-    const max = assertInt32(value.max, `Attribute "${attrName}".max`);
+    const min = assertInt32(value.min, attrName, ".min");
+    const max = assertInt32(value.max, attrName, ".max");
     writer.writeUint8(ValueTag.RangeOfInteger);
-    writeAttributeName(writer, wireName, `Attribute "${attrName}" name`);
+    writeAttributeName(writer, wireName);
     writer.writeUint16(8);
     writer.writeInt32(min);
     writer.writeInt32(max);
@@ -397,9 +417,9 @@ function writeTaggedRecord(
     const langBytes = utf8Encoder.encode(value.lang);
     const textBytes = utf8Encoder.encode(value.value);
     const totalLen = 2 + langBytes.byteLength + 2 + textBytes.byteLength;
-    assertLength16(totalLen, `Attribute "${attrName}" value`);
+    assertLength16(totalLen, attrName, "value");
     writer.writeUint8(tag);
-    writeAttributeName(writer, wireName, `Attribute "${attrName}" name`);
+    writeAttributeName(writer, wireName);
     writer.writeUint16(totalLen);
     writer.writeUint16(langBytes.byteLength);
     writer.writeBytes(langBytes);
@@ -414,20 +434,17 @@ function writeTaggedRecord(
         `Attribute "${attrName}": expected string for tag 0x${tag.toString(16)}`,
       );
     }
-    const strBytes = utf8Encoder.encode(value);
-    assertLength16(strBytes.byteLength, `Attribute "${attrName}" value`);
     writer.writeUint8(tag);
-    writeAttributeName(writer, wireName, `Attribute "${attrName}" name`);
-    writer.writeUint16(strBytes.byteLength);
-    writer.writeBytes(strBytes);
+    writeAttributeName(writer, wireName);
+    writer.writeString16(value, attrName, "value");
     return;
   }
 
   // Unknown/custom value tag: require Uint8Array raw payload.
   if (value instanceof Uint8Array) {
-    assertLength16(value.byteLength, `Attribute "${attrName}" value`);
+    assertLength16(value.byteLength, attrName, "value");
     writer.writeUint8(tag);
-    writeAttributeName(writer, wireName, `Attribute "${attrName}" name`);
+    writeAttributeName(writer, wireName);
     writer.writeUint16(value.byteLength);
     writer.writeBytes(value);
     return;
@@ -465,7 +482,7 @@ function writeSingleInput(
   }
 
   if (isUnknownValue(input)) {
-    assertLength16(input.raw.byteLength, `Attribute "${attrName}" raw value`);
+    assertLength16(input.raw.byteLength, attrName, "raw value");
     if (!Number.isInteger(input.tag) || input.tag < 0x10 || input.tag > 0xff) {
       throw new RangeError(
         `Attribute "${attrName}": invalid unknown tag 0x${input.tag.toString(16)}`,
@@ -482,7 +499,7 @@ function writeSingleInput(
       );
     }
     writer.writeUint8(input.tag);
-    writeAttributeName(writer, wireName, `Attribute "${attrName}" name`);
+    writeAttributeName(writer, wireName);
     writer.writeUint16(input.raw.byteLength);
     writer.writeBytes(input.raw);
     return;
@@ -524,22 +541,26 @@ function writeCollectionMembers(
       throw new RangeError("Collection member attribute name cannot be empty");
     }
     const values = normalizeAttributeValues(memberName, memberInput);
-    const memberNameBytes = utf8Encoder.encode(memberName);
-    assertLength16(
-      memberNameBytes.byteLength,
-      `Collection member "${memberName}" name`,
-    );
 
     // RFC 8010 §3.7: memberAttrName carries name-length = 0 and the member name
     // as its value, followed by one or more value records with name-length = 0.
     writer.writeUint8(ValueTag.MemberAttrName);
     writer.writeUint16(0);
-    writer.writeUint16(memberNameBytes.byteLength);
-    writer.writeBytes(memberNameBytes);
+    writer.writeString16(memberName, memberName, "name");
 
     for (const val of values) {
       writeSingleInput(writer, memberName, "", val, depth);
     }
+  }
+}
+
+/** Text is written as UTF-8, so the message mustn't say it is anything else. */
+function assertUtf8Charset(input: IppAttributeSingleInput): void {
+  const charset = isTaggedValue(input) ? input.value : input;
+  if (typeof charset === "string" && !isUtf8Charset(charset)) {
+    throw new RangeError(
+      `Attribute "attributes-charset": text is always written as UTF-8, so expected "utf-8", got "${charset}"`,
+    );
   }
 }
 
@@ -586,13 +607,19 @@ function encodeMessage(
   if (!Number.isInteger(code) || code < 0 || code > 0xffff) {
     throw new RangeError(`Invalid IPP operation/status code ${code}`);
   }
-  const reqId = assertInt32(requestId, "requestId");
+  if (
+    !Number.isInteger(requestId) ||
+    requestId < MIN_INT32 ||
+    requestId > MAX_INT32
+  ) {
+    throw new TypeError("requestId: expected 32-bit signed integer");
+  }
 
   const writer = new ByteWriter();
   writer.writeUint8(version.major);
   writer.writeUint8(version.minor);
   writer.writeUint16(code);
-  writer.writeInt32(reqId);
+  writer.writeInt32(requestId);
 
   for (const group of groups) {
     if (
@@ -611,6 +638,9 @@ function encodeMessage(
         throw new RangeError("Attribute name cannot be empty");
       }
       const values = normalizeAttributeValues(attrName, attrInput);
+      if (attrName === "attributes-charset" && group === groups[0]) {
+        values.forEach(assertUtf8Charset);
+      }
       for (let i = 0; i < values.length; i++) {
         const val = values[i]!;
         writeSingleInput(writer, attrName, i === 0 ? attrName : "", val, 0);
@@ -619,13 +649,14 @@ function encodeMessage(
   }
 
   writer.writeUint8(DelimiterTag.EndOfAttributes);
-  if (payload !== undefined && payload.byteLength > 0) {
-    writer.writeBytes(payload);
-  }
-
-  return writer.finish();
+  return writer.finish(payload);
 }
 
+/**
+ * Encode an IPP request. Text is always written as UTF-8, which every printer
+ * must accept (RFC 8011 §4.1.4.1), so any `attributes-charset` but `utf-8` or its
+ * subset `us-ascii` throws.
+ */
 export function encodeRequest(request: IppRequestInput): Uint8Array {
   const requestId = request.requestId ?? 1;
   if (
@@ -646,6 +677,11 @@ export function encodeRequest(request: IppRequestInput): Uint8Array {
   );
 }
 
+/**
+ * Encode an IPP response. As in a request, text is always written as UTF-8: to
+ * encode one that was decoded from another charset, set `attributes-charset` to
+ * `utf-8` first.
+ */
 export function encodeResponse(response: IppResponseInput): Uint8Array {
   return encodeMessage(
     response.version ?? DEFAULT_VERSION,

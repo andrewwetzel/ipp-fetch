@@ -5,6 +5,7 @@ import {
   isCharacterStringTag,
   isDelimiterTag,
   isOutOfBandTag,
+  isUtf8Charset,
 } from "./tags.ts";
 import {
   IppDecodeError,
@@ -26,6 +27,19 @@ interface Cursor {
   readonly bytes: Uint8Array;
   readonly view: DataView;
   offset: number;
+  /** Reads text and name values, which use the message's `attributes-charset`. */
+  text: TextDecoder;
+}
+
+/** The decoder for an `attributes-charset` value, or UTF-8 for one we can't read. */
+function charsetDecoder(charset: string): TextDecoder {
+  // Some printers say us-ascii but send UTF-8.
+  if (isUtf8Charset(charset)) return utf8Decoder;
+  try {
+    return new TextDecoder(charset, { ignoreBOM: true });
+  } catch {
+    return utf8Decoder;
+  }
 }
 
 function appendAttr(
@@ -325,14 +339,17 @@ function decodeValue(
     ) {
       return { tag, raw: valueBytes.slice() };
     }
-    const value = utf8Decoder.decode(
+    const value = cursor.text.decode(
       valueBytes.subarray(textLenOffset + 2, textLenOffset + 2 + textLength),
     );
     return { lang, value };
   }
 
   if (isCharacterStringTag(tag)) {
-    return utf8Decoder.decode(valueBytes);
+    const localized =
+      tag === ValueTag.TextWithoutLanguage ||
+      tag === ValueTag.NameWithoutLanguage;
+    return (localized ? cursor.text : utf8Decoder).decode(valueBytes);
   }
 
   // Unknown value tag code: preserve tag and raw bytes verbatim.
@@ -349,6 +366,7 @@ function decodeValue(
  *   always returns an array of matching groups (never an object for 1 group).
  * - A malformed value of a known syntax decodes as `{ tag, raw }` without
  *   throwing, and any payload bytes on out-of-band tags are dropped.
+ * - Text and name values are read in the message's `attributes-charset`.
  */
 export function decode(input: IppBinaryInput): IppDecodedMessage {
   const bytes = toUint8Array(input, "IPP message input");
@@ -371,7 +389,7 @@ export function decode(input: IppBinaryInput): IppDecodedMessage {
   const code = view.getUint16(2, false);
   const requestId = view.getInt32(4, false);
 
-  const cursor: Cursor = { bytes, view, offset: 8 };
+  const cursor: Cursor = { bytes, view, offset: 8, text: utf8Decoder };
   const groups: IppDecodedGroup[] = [];
   let currentAttrs: Record<string, IppDecodedValue[]> | null = null;
   let lastAttrName: string | null = null;
@@ -447,6 +465,13 @@ export function decode(input: IppBinaryInput): IppDecodedMessage {
       0,
     );
     appendAttr(currentAttrs, attrName, decoded);
+    if (
+      attrName === "attributes-charset" &&
+      groups.length === 1 &&
+      typeof decoded === "string"
+    ) {
+      cursor.text = charsetDecoder(decoded);
+    }
   }
 
   if (!foundEnd) {

@@ -828,6 +828,138 @@ describe("round-trips for every IPP syntax", () => {
     assert.equal(mod.Operation.PrintJob, Operation.PrintJob);
   });
 
+  it("reads text and names in the message's attributes-charset (RFC 8010 §3.9)", () => {
+    const attribute = (tag, name, value) =>
+      bytes(tag, 0, name.length, ascii(name), 0, value.length, value);
+    const message = (charset) =>
+      bytes(
+        [1, 1, 0, 0, 0, 0, 0, 1, DelimiterTag.OperationAttributes],
+        attribute(ValueTag.Charset, "attributes-charset", ascii(charset)),
+        attribute(ValueTag.NaturalLanguage, "attributes-natural-language", ascii("fr")),
+        attribute(ValueTag.TextWithoutLanguage, "status-message", [0x70, 0xe9]),
+        DelimiterTag.JobAttributes,
+        attribute(ValueTag.NameWithoutLanguage, "job-name", [0xe9, 0x74]),
+        attribute(ValueTag.NameWithLanguage, "job-originating-user-name", [
+          0, 2, ...ascii("fr"), 0, 3, 0x7a, 0x6f, 0xe9,
+        ]),
+        DelimiterTag.EndOfAttributes,
+      );
+
+    const latin1 = decodeResponse(message("iso-8859-1"));
+    assert.deepEqual(latin1.groups[0].attributes["status-message"], ["pé"]);
+    assert.deepEqual(latin1.groups[1].attributes["job-name"], ["ét"]);
+    assert.deepEqual(latin1.groups[1].attributes["job-originating-user-name"], [
+      { lang: "fr", value: "zoé" },
+    ]);
+
+    // A charset the runtime can't read falls back to UTF-8 instead of failing.
+    for (const charset of ["utf-8", "UTF-8", "us-ascii", "x-made-up"]) {
+      const decoded = decodeResponse(message(charset));
+      assert.deepEqual(decoded.groups[1].attributes["job-name"], ["\ufffdt"]);
+    }
+  });
+
+  it("refuses to label its UTF-8 text with another charset", () => {
+    const groups = (charset) => [
+      {
+        tag: DelimiterTag.OperationAttributes,
+        attributes: { "attributes-charset": charset, "status-message": "pé" },
+      },
+    ];
+    for (const charset of [
+      "iso-8859-1",
+      ["utf-16"],
+      ["utf-8", "iso-8859-1"],
+      { tag: ValueTag.Charset, value: "windows-1252" },
+    ]) {
+      const isRefused = (err) =>
+        err instanceof RangeError && /attributes-charset.*UTF-8/.test(err.message);
+      assert.throws(
+        () => encodeRequest({ operation: Operation.PrintJob, groups: groups(charset) }),
+        isRefused,
+      );
+      assert.throws(
+        () => encodeResponse({ statusCode: 0, groups: groups(charset) }),
+        isRefused,
+      );
+    }
+    for (const charset of ["utf-8", "UTF-8", "us-ascii", ["utf-8"]]) {
+      const response = encodeResponse({ statusCode: 0, groups: groups(charset) });
+      assert.deepEqual(
+        decodeResponse(response).groups[0].attributes["status-message"],
+        ["pé"],
+      );
+    }
+
+    // A job's own attributes-charset says what its creator used, not this message.
+    const job = { "job-id": 1, "attributes-charset": "iso-8859-1" };
+    const listed = encodeResponse({
+      statusCode: 0,
+      groups: [...groups("utf-8"), { tag: DelimiterTag.JobAttributes, attributes: job }],
+    });
+    assert.deepEqual(
+      decodeResponse(listed).groups[1].attributes["attributes-charset"],
+      ["iso-8859-1"],
+    );
+  });
+
+  it("writes any string as UTF-8, up to the 32767 bytes a length can hold", () => {
+    const nameFor = (text) => `x-${Array.from(text).slice(0, 5).join("")}`;
+    const roundTrip = (text) =>
+      decodeResponse(
+        encodeResponse({
+          statusCode: 0,
+          groups: [
+            {
+              tag: DelimiterTag.JobAttributes,
+              attributes: { "job-name": text, [nameFor(text)]: 1 },
+            },
+          ],
+        }),
+      ).groups[0].attributes;
+
+    for (const text of [
+      "",
+      "plain",
+      "abc\u00e9def",
+      "\u65e5\u672c\u8a9e",
+      "ok \u{1f5a8}\ufe0f done",
+      "x".repeat(32767),
+      "\u00e9".repeat(16383),
+    ]) {
+      const attributes = roundTrip(text);
+      assert.deepEqual(attributes["job-name"], [text]);
+      assert.deepEqual(attributes[nameFor(text)], [1]);
+    }
+    assert.deepEqual(roundTrip("a\ud800b")["job-name"], ["a\ufffdb"]);
+
+    for (const [text, length] of [
+      ["x".repeat(32768), 32768],
+      ["\u00e9".repeat(16384), 32768],
+      ["\u00e9".repeat(40000), 80000],
+    ]) {
+      assert.throws(
+        () => roundTrip(text),
+        (err) =>
+          err instanceof RangeError &&
+          err.message.includes(`"job-name" value: byte length ${length}`),
+      );
+    }
+  });
+
+  it("returns an array over exactly the message, document included", () => {
+    for (const data of [undefined, new Uint8Array(0), new Uint8Array(5000).fill(9)]) {
+      const encoded = encodeRequest({
+        operation: Operation.PrintJob,
+        groups: [],
+        ...(data !== undefined ? { data } : {}),
+      });
+      assert.equal(encoded.byteLength, 9 + (data?.byteLength ?? 0));
+      assert.equal(encoded.buffer.byteLength, encoded.byteLength);
+      assert.deepEqual(decodeRequest(encoded).data, data ?? new Uint8Array(0));
+    }
+  });
+
   it("enforces RFC 8011 requestId range 1..2^31-1 on requests and allows 0 on responses", () => {
     for (const badId of [0, -1, -2147483648, 1.5, Number.NaN, 0x80000000]) {
       assert.throws(

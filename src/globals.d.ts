@@ -7,6 +7,10 @@
 interface TextEncoder {
   readonly encoding: string;
   encode(input?: string): Uint8Array;
+  encodeInto(
+    source: string,
+    destination: Uint8Array,
+  ): { readonly read: number; readonly written: number };
 }
 
 declare var TextEncoder: {
@@ -95,6 +99,17 @@ interface ReadableStream<R = Uint8Array> {
   getReader(): ReadableStreamDefaultReader<R>;
   cancel(reason?: unknown): Promise<void>;
 }
+
+declare var ReadableStream: {
+  prototype: ReadableStream;
+  new <R = Uint8Array>(source: {
+    pull?(controller: {
+      enqueue(chunk: R): void;
+      close(): void;
+    }): Promise<void> | void;
+    cancel?(reason?: unknown): Promise<void> | void;
+  }): ReadableStream<R>;
+};
 
 interface Blob {
   readonly size: number;

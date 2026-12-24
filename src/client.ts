@@ -17,14 +17,22 @@ import {
 } from "./types.ts";
 
 const DEFAULT_VERSION: IppVersion = { major: 2, minor: 0 };
-const FALLBACK_VERSION: IppVersion = { major: 1, minor: 1 };
-const DEFAULT_CHARSET = "utf-8";
+const IPP_1_1: IppVersion = { major: 1, minor: 1 };
+const MAX_OFFERS_TAKEN = 2;
+// The one charset every printer must accept (RFC 8011 §4.1.4.1), and the one
+// the encoder writes.
+const CHARSET = "utf-8";
 const DEFAULT_LANGUAGE = "en-us";
 const DEFAULT_IPP_PORT = "631";
 const MAX_REDIRECTS = 3;
 const MAX_INT32 = 0x7fffffff;
 
 const REDIRECT_STATUSES = new Set([301, 302, 307, 308]);
+// What a printer that can't do Validate-Job may answer it with. The rest (401,
+// 404) would refuse Print-Job too.
+const UNUSABLE_CHECK_STATUSES: ReadonlySet<number> = new Set([
+  400, 405, 500, 501,
+]);
 const SENSITIVE_REDIRECT_HEADERS = new Set([
   "authorization",
   "cookie",
@@ -50,7 +58,7 @@ export const PrinterState = {
 
 export type PrinterState = (typeof PrinterState)[keyof typeof PrinterState];
 
-export const PRINTER_STATE_NAMES: Readonly<Record<number, string>> = {
+const PRINTER_STATE_NAMES: Readonly<Record<number, string>> = {
   [PrinterState.Idle]: "idle",
   [PrinterState.Processing]: "processing",
   [PrinterState.Stopped]: "stopped",
@@ -72,7 +80,7 @@ export const JobState = {
 
 export type JobState = (typeof JobState)[keyof typeof JobState];
 
-export const JOB_STATE_NAMES: Readonly<Record<number, string>> = {
+const JOB_STATE_NAMES: Readonly<Record<number, string>> = {
   [JobState.Pending]: "pending",
   [JobState.PendingHeld]: "pending-held",
   [JobState.Processing]: "processing",
@@ -112,15 +120,25 @@ export interface IppAbortSignal {
   removeEventListener(type: "abort", listener: () => void): void;
 }
 
+/**
+ * The runtime's own `Request` type (DOM, Node, Workers, Deno or Bun), so `fetch`
+ * from any of them fits `IppFetch`, or a minimal shape when no web types are loaded.
+ */
+type WebRequest = typeof globalThis extends {
+  Request: { prototype: infer T extends { signal: unknown; body: unknown } };
+}
+  ? T
+  : { signal: IppAbortSignal; body: IppReadableStreamLike };
+
 export interface IppFetchInit {
   readonly method: "POST";
   readonly headers: Record<string, string>;
-  readonly body: ArrayBuffer;
+  /** The whole request, or a stream when the document was given as one. */
+  readonly body: ArrayBuffer | NonNullable<WebRequest["body"]>;
+  /** Set with a stream body, where Node's `fetch` requires it. */
+  readonly duplex?: "half";
   readonly redirect: "manual";
-  // Typed as `any` so native `fetch` from DOM, @types/node, and
-  // @cloudflare/workers-types is directly assignable without naming a global
-  // AbortSignal type in emitted declarations.
-  readonly signal?: any;
+  readonly signal?: WebRequest["signal"];
 }
 
 export interface IppFetchHeaders {
@@ -143,7 +161,7 @@ export interface IppFetchResponse {
 
 export type IppFetch = (
   input: string,
-  init?: IppFetchInit,
+  init: IppFetchInit,
 ) => Promise<IppFetchResponse>;
 
 export interface IppBlobLike {
@@ -154,7 +172,6 @@ export interface IppBlobLike {
 
 export interface IppReadableStreamReaderLike {
   read(): Promise<{ readonly done: boolean; readonly value?: unknown }>;
-  releaseLock?(): void;
   cancel?(reason?: unknown): Promise<unknown>;
 }
 
@@ -162,6 +179,12 @@ export interface IppReadableStreamLike {
   getReader(): IppReadableStreamReaderLike;
 }
 
+/**
+ * A document to send. A stream is sent as it is read, never held in memory. It
+ * belongs to the call from then on: it is read to the end, or canceled if the
+ * call fails. It goes out without a length, so a printer that answers HTTP 411
+ * needs bytes instead.
+ */
 export type IppDocumentData =
   | IppBinaryInput
   | IppBlobLike
@@ -170,17 +193,22 @@ export type IppDocumentData =
 export interface IppRequestOptions {
   readonly headers?: IppHeadersInit;
   readonly signal?: IppAbortSignal;
+  /** Milliseconds for the whole call. There is no default. */
   readonly timeout?: number;
+  /** IPP version for this call only. */
   readonly version?: IppVersionInput;
 }
 
 export interface PrinterOptions {
   readonly headers?: IppHeadersInit;
+  /** Used instead of the global `fetch`, e.g. to trust a self-signed certificate. */
   readonly fetch?: IppFetch;
   readonly signal?: IppAbortSignal;
+  /** Milliseconds for each call. There is no default. */
   readonly timeout?: number;
+  /** IPP version to try first (default 2.0), before one the printer asks for. */
   readonly version?: IppVersionInput;
-  readonly charset?: string;
+  /** Language for the printer's messages (default `en-us`). */
   readonly language?: string;
   readonly requestingUserName?: string;
 }
@@ -196,6 +224,7 @@ export interface PrintOptions extends IppRequestOptions {
   readonly documentName?: string;
   readonly documentFormat?: string;
   readonly requestingUserName?: string;
+  /** Refuse the job, rather than print without them, if options aren't supported. */
   readonly fidelity?: boolean;
   readonly copies?: number;
   readonly sides?: PrintSides;
@@ -204,14 +233,16 @@ export interface PrintOptions extends IppRequestOptions {
   readonly printQuality?: number;
   readonly orientation?: number;
   readonly colorMode?: string;
+  /**
+   * Any other operation attribute, such as `compression`. Text is sent as UTF-8,
+   * so `attributes-charset` can't be changed to another charset.
+   */
   readonly operationAttributes?: IppAttributesInput;
+  /** Any other job attribute, such as `finishings` or `media-col`. */
   readonly jobAttributes?: IppAttributesInput;
 }
 
-export type ValidateOptions = PrintOptions;
-
 export interface GetPrinterAttributesOptions extends IppRequestOptions {
-  readonly requestedAttributes?: readonly string[];
   readonly documentFormat?: string;
   readonly requestingUserName?: string;
 }
@@ -227,7 +258,6 @@ export interface GetJobsOptions extends IppRequestOptions {
 }
 
 export interface GetJobAttributesOptions extends IppRequestOptions {
-  readonly requestedAttributes?: readonly string[];
   readonly requestingUserName?: string;
 }
 
@@ -245,7 +275,17 @@ export interface PrinterSupply {
   readonly highLevel?: number;
 }
 
-export interface PrinterAttributesResult {
+/** What every operation returns: the printer's status and the full response. */
+export interface IppResult {
+  readonly statusCode: number;
+  readonly statusName: string;
+  readonly statusMessage?: string;
+  /** Attributes the printer ignored or changed. */
+  readonly unsupportedAttributes?: IppDecodedAttributes;
+  readonly response: IppDecodedResponse;
+}
+
+export interface PrinterAttributesResult extends IppResult {
   readonly state?: number;
   readonly stateName?: string;
   readonly stateReasons: readonly string[];
@@ -264,11 +304,6 @@ export interface PrinterAttributesResult {
   readonly operationsSupported: readonly number[];
   readonly supplies: readonly PrinterSupply[];
   readonly attributes: IppDecodedAttributes;
-  readonly statusCode: number;
-  readonly statusName: string;
-  readonly statusMessage?: string;
-  readonly unsupportedAttributes?: IppDecodedAttributes;
-  readonly response: IppDecodedResponse;
 }
 
 export interface IppJob {
@@ -282,37 +317,12 @@ export interface IppJob {
   readonly attributes: IppDecodedAttributes;
 }
 
-export interface PrintResult extends IppJob {
-  readonly statusCode: number;
-  readonly statusName: string;
-  readonly statusMessage?: string;
-  readonly unsupportedAttributes?: IppDecodedAttributes;
-  readonly response: IppDecodedResponse;
-}
+export interface JobResult extends IppJob, IppResult {}
 
-export interface JobResult extends IppJob {
-  readonly statusCode: number;
-  readonly statusName: string;
-  readonly statusMessage?: string;
-  readonly unsupportedAttributes?: IppDecodedAttributes;
-  readonly response: IppDecodedResponse;
-}
-
-export interface ValidateResult {
-  readonly statusCode: number;
-  readonly statusName: string;
-  readonly statusMessage?: string;
-  readonly unsupportedAttributes?: IppDecodedAttributes;
-  readonly response: IppDecodedResponse;
-}
-
-export interface CancelResult {
-  readonly statusCode: number;
-  readonly statusName: string;
-  readonly statusMessage?: string;
-  readonly response: IppDecodedResponse;
-}
-
+/**
+ * The printer answered with an IPP error status, or answered before the whole of
+ * a streamed document was sent. `response` has the full answer either way.
+ */
 export class IppError extends Error {
   readonly statusCode: number;
   readonly statusName: string;
@@ -603,11 +613,9 @@ function normalizeAbortReason(reason: unknown): unknown {
 function raceWithSignal<T>(
   promise: Promise<T>,
   signal: IppAbortSignal | undefined,
-  onAbort?: () => void,
 ): Promise<T> {
   if (signal === undefined) return promise;
   if (signal.aborted) {
-    onAbort?.();
     // Prevent unhandled rejection if the underlying promise rejects after abort.
     promise.catch(() => {});
     return Promise.reject(normalizeAbortReason(signal.reason));
@@ -615,7 +623,6 @@ function raceWithSignal<T>(
 
   return new Promise<T>((resolve, reject) => {
     const handleAbort = (): void => {
-      onAbort?.();
       reject(normalizeAbortReason(signal.reason));
     };
     signal.addEventListener("abort", handleAbort, { once: true });
@@ -648,70 +655,100 @@ function isReadableStreamLike(value: unknown): value is IppReadableStreamLike {
   );
 }
 
-async function readDocumentData(
+/** A document that can only be sent once, read as fast as `fetch` takes it. */
+class StreamDocument {
+  private readonly reader: IppReadableStreamReaderLike;
+  private readonly peeked: Uint8Array[] = [];
+  /** The source has been read to its end. */
+  isRead = false;
+  private sourceError: { readonly reason: unknown } | undefined;
+
+  constructor(source: IppReadableStreamLike) {
+    this.reader = source.getReader();
+  }
+
+  /** The next non-empty chunk, or `undefined` at the end. */
+  private async read(): Promise<Uint8Array | undefined> {
+    try {
+      while (true) {
+        const { done, value } = await this.reader.read();
+        if (done) {
+          this.isRead = true;
+          return undefined;
+        }
+        if (value === undefined) continue;
+        const chunk = toUint8Array(value, "ReadableStream chunk");
+        if (chunk.byteLength > 0) return chunk;
+      }
+    } catch (reason) {
+      this.sourceError = { reason };
+      throw reason;
+    }
+  }
+
+  /** Read just enough to tell the document's format, keeping it to send later. */
+  async peek(
+    length: number,
+    signal: IppAbortSignal | undefined,
+  ): Promise<Uint8Array> {
+    const start: number[] = [];
+    while (start.length < length) {
+      const chunk = await raceWithSignal(this.read(), signal);
+      if (chunk === undefined) break;
+      this.peeked.push(chunk);
+      start.push(...chunk.subarray(0, length));
+    }
+    return Uint8Array.from(start);
+  }
+
+  /** `head`, then the document. */
+  body(head: Uint8Array): ReadableStream {
+    const ready = [head, ...this.peeked];
+    return new ReadableStream({
+      pull: async (controller) => {
+        const chunk = ready.shift() ?? (await this.read());
+        if (chunk === undefined) controller.close();
+        else controller.enqueue(chunk);
+      },
+      cancel: (reason) => {
+        this.cancel(reason);
+      },
+    });
+  }
+
+  cancel(reason: unknown): void {
+    this.reader.cancel?.(reason).catch(() => {});
+  }
+
+  /** Let go of the source, and say why the call failed: its own error if it had one. */
+  fail(err: unknown): unknown {
+    this.cancel(err);
+    return this.sourceError !== undefined ? this.sourceError.reason : err;
+  }
+}
+
+type OutgoingDocument = Uint8Array | StreamDocument;
+
+async function readBytes(
   data: IppDocumentData,
   signal: IppAbortSignal | undefined,
 ): Promise<Uint8Array> {
-  if (signal?.aborted) {
-    throw normalizeAbortReason(signal.reason);
-  }
-
-  if (isBinaryInput(data)) {
-    return toUint8Array(data, "Document data");
-  }
-
+  if (isBinaryInput(data)) return toUint8Array(data, "Document data");
   if (isBlobLike(data)) {
-    const ab = await raceWithSignal(data.arrayBuffer(), signal);
-    return toUint8Array(ab, "Blob document data");
+    const buffer = await raceWithSignal(data.arrayBuffer(), signal);
+    return toUint8Array(buffer, "Blob document data");
   }
-
-  if (isReadableStreamLike(data)) {
-    const reader = data.getReader();
-    const chunks: Uint8Array[] = [];
-    let totalLength = 0;
-    try {
-      while (true) {
-        const result = await raceWithSignal(reader.read(), signal, () => {
-          void reader.cancel?.(normalizeAbortReason(signal?.reason)).catch(
-            () => {},
-          );
-        });
-        if (result.done) break;
-        if (result.value !== undefined) {
-          const chunk = toUint8Array(result.value, "ReadableStream chunk");
-          if (chunk.byteLength > 0) {
-            chunks.push(chunk);
-            totalLength += chunk.byteLength;
-          }
-        }
-      }
-    } catch (err) {
-      await reader.cancel?.(err).catch(() => {});
-      throw err;
-    } finally {
-      reader.releaseLock?.();
-    }
-
-    if (chunks.length === 0) return new Uint8Array(0);
-    if (chunks.length === 1) return chunks[0]!;
-    const out = new Uint8Array(totalLength);
-    let offset = 0;
-    for (const chunk of chunks) {
-      out.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-    return out;
-  }
-
   throw new TypeError(
     "Document data must be a Uint8Array, ArrayBuffer, ArrayBufferView, Blob, or ReadableStream",
   );
 }
 
+const PDF_MAGIC_LENGTH = 5;
+
 function detectDocumentFormat(bytes: Uint8Array): string {
   // PDF magic header "%PDF-" (0x25 0x50 0x44 0x46 0x2d)
   if (
-    bytes.byteLength >= 5 &&
+    bytes.byteLength >= PDF_MAGIC_LENGTH &&
     bytes[0] === 0x25 &&
     bytes[1] === 0x50 &&
     bytes[2] === 0x44 &&
@@ -721,19 +758,6 @@ function detectDocumentFormat(bytes: Uint8Array): string {
     return "application/pdf";
   }
   return "application/octet-stream";
-}
-
-function toExactArrayBuffer(bytes: Uint8Array): ArrayBuffer {
-  if (
-    bytes.byteOffset === 0 &&
-    bytes.byteLength === bytes.buffer.byteLength &&
-    Object.prototype.toString.call(bytes.buffer) === "[object ArrayBuffer]"
-  ) {
-    return bytes.buffer as ArrayBuffer;
-  }
-  const copy = new Uint8Array(bytes.byteLength);
-  copy.set(bytes);
-  return copy.buffer;
 }
 
 function isTextWithLanguage(
@@ -824,6 +848,18 @@ function extractUnsupportedAttributes(
   return groups[0];
 }
 
+function resultOf(response: IppDecodedResponse): IppResult {
+  const statusMessage = extractStatusMessage(response);
+  const unsupportedAttributes = extractUnsupportedAttributes(response);
+  return {
+    statusCode: response.statusCode,
+    statusName: statusName(response.statusCode),
+    ...(statusMessage !== undefined ? { statusMessage } : {}),
+    ...(unsupportedAttributes !== undefined ? { unsupportedAttributes } : {}),
+    response,
+  };
+}
+
 function parseSupplies(attrs: IppDecodedAttributes): PrinterSupply[] {
   const names = attrs["marker-names"];
   const colors = attrs["marker-colors"];
@@ -883,8 +919,46 @@ function parseJobAttributes(attrs: IppDecodedAttributes): IppJob {
   };
 }
 
-function isGreaterThanVersion11(version: IppVersion): boolean {
+function isNewerThan11(version: IppVersion): boolean {
   return version.major > 1 || (version.major === 1 && version.minor > 1);
+}
+
+function isSameVersion(a: IppVersion, b: IppVersion | undefined): boolean {
+  return a.major === b?.major && a.minor === b.minor;
+}
+
+/**
+ * The version to try after those in `tried` were refused: the one the printer
+ * offered (RFC 8011 §4.1.8), else 1.1, and never the same one twice. Nothing is
+ * `offered` with an HTTP 400, which may not be about the version, so then 1.1 is
+ * only a step down.
+ */
+function nextVersion(
+  tried: readonly IppVersion[],
+  offered?: IppVersion,
+): IppVersion | undefined {
+  const isNew = (version: IppVersion): boolean =>
+    !tried.some((other) => isSameVersion(version, other));
+  if (
+    offered !== undefined &&
+    offered.major > 0 &&
+    tried.length <= MAX_OFFERS_TAKEN &&
+    isNew(offered)
+  ) {
+    return offered;
+  }
+  return (offered !== undefined || tried.some(isNewerThan11)) && isNew(IPP_1_1)
+    ? IPP_1_1
+    : undefined;
+}
+
+/** Where one call's requests go, and how. Redirects and refusals update it. */
+interface Route {
+  url: string;
+  headers: Record<string, string>;
+  version: IppVersion;
+  /** The caller chose the version for this call, so it isn't remembered. */
+  readonly isOneOff: boolean;
 }
 
 function hasOwnDefined(
@@ -895,6 +969,16 @@ function hasOwnDefined(
     Object.prototype.hasOwnProperty.call(record, key) &&
     record[key] !== undefined
   );
+}
+
+/** Sort out `(names, options)` from `(options)`. */
+function splitNames<T extends object>(
+  first: readonly string[] | T | undefined,
+  second: T | undefined,
+): [readonly string[], T | Record<string, never>] {
+  return Array.isArray(first)
+    ? [first, second ?? {}]
+    : [[], (first as T | undefined) ?? second ?? {}];
 }
 
 export class Printer {
@@ -908,10 +992,11 @@ export class Printer {
   private readonly fetchImpl: IppFetch | undefined;
   private readonly defaultSignal: IppAbortSignal | undefined;
   private readonly defaultTimeout: number | undefined;
-  private readonly charset: string;
   private readonly language: string;
   private readonly requestingUserName: string | undefined;
   private currentVersion: IppVersion;
+  /** A version this printer has answered, so an HTTP 400 isn't about the version. */
+  private acceptedVersion: IppVersion | undefined;
   private nextRequestId = 1;
 
   constructor(url: string | IppUrlLike, options: PrinterOptions = {}) {
@@ -924,7 +1009,6 @@ export class Printer {
     this.defaultSignal = options.signal;
     this.defaultTimeout = validateTimeout(options.timeout);
     this.currentVersion = parseVersion(options.version);
-    this.charset = options.charset ?? DEFAULT_CHARSET;
     this.language = options.language ?? DEFAULT_LANGUAGE;
     this.requestingUserName = options.requestingUserName;
   }
@@ -935,37 +1019,22 @@ export class Printer {
   }
 
   /**
-   * Fetch printer attributes (`Get-Printer-Attributes`).
+   * Fetch printer attributes (`Get-Printer-Attributes`): the ones named, or all.
    */
+  attributes(
+    names?: readonly string[],
+    options?: GetPrinterAttributesOptions,
+  ): Promise<PrinterAttributesResult>;
+  attributes(
+    options: GetPrinterAttributesOptions,
+  ): Promise<PrinterAttributesResult>;
   async attributes(
     namesOrOptions?: readonly string[] | GetPrinterAttributesOptions,
     maybeOptions?: GetPrinterAttributesOptions,
   ): Promise<PrinterAttributesResult> {
-    let names: readonly string[] | undefined;
-    let options: GetPrinterAttributesOptions;
-
-    if (Array.isArray(namesOrOptions)) {
-      names = namesOrOptions;
-      options = maybeOptions ?? {};
-    } else if (namesOrOptions !== undefined) {
-      const opts = namesOrOptions as GetPrinterAttributesOptions;
-      names = opts.requestedAttributes;
-      options = opts;
-    } else {
-      options = maybeOptions ?? {};
-      names = options.requestedAttributes;
-    }
-
-    const opAttrs: Record<string, IppAttributesInput[string]> = {
-      "attributes-charset": this.charset,
-      "attributes-natural-language": this.language,
-      "printer-uri": this.uri,
-    };
-    const user = options.requestingUserName ?? this.requestingUserName;
-    if (user !== undefined) opAttrs["requesting-user-name"] = user;
-    if (names !== undefined && names.length > 0) {
-      opAttrs["requested-attributes"] = names;
-    }
+    const [names, options] = splitNames(namesOrOptions, maybeOptions);
+    const opAttrs = this.operationAttributes(options);
+    if (names.length > 0) opAttrs["requested-attributes"] = names;
     if (options.documentFormat !== undefined) {
       opAttrs["document-format"] = options.documentFormat;
     }
@@ -991,8 +1060,6 @@ export class Printer {
     const location = readFirstText(printerAttrs, "printer-location");
     const queuedJobCount = readFirstNumber(printerAttrs, "queued-job-count");
     const colorSupported = readFirstBoolean(printerAttrs, "color-supported");
-    const statusMessage = extractStatusMessage(response);
-    const unsupportedAttributes = extractUnsupportedAttributes(response);
 
     return {
       ...(state !== undefined
@@ -1023,86 +1090,62 @@ export class Printer {
       ),
       supplies: parseSupplies(printerAttrs),
       attributes: printerAttrs,
-      statusCode: response.statusCode,
-      statusName: statusName(response.statusCode),
-      ...(statusMessage !== undefined ? { statusMessage } : {}),
-      ...(unsupportedAttributes !== undefined ? { unsupportedAttributes } : {}),
-      response,
+      ...resultOf(response),
     };
   }
 
   /**
    * Submit a document to print (`Print-Job`).
+   *
+   * A stream can only be sent once, so the job is checked first with a
+   * `Validate-Job` request, which settles redirects, the IPP version and sign-in
+   * before any of the stream is sent. If the printer answers before it has the
+   * whole stream, that is an `IppError`, and any job it made is in its `response`.
    */
   async print(
     data: IppDocumentData,
     options: PrintOptions = {},
-  ): Promise<PrintResult> {
-    const response = await this.withRequestLifecycle(
+  ): Promise<JobResult> {
+    const response = await this.withDocument(
+      data,
       options,
-      async (effectiveSignal) => {
-        const docBytes = await readDocumentData(data, effectiveSignal);
+      async (document, signal) => {
+        const isStream = document instanceof StreamDocument;
         const documentFormat =
-          options.documentFormat ?? detectDocumentFormat(docBytes);
+          options.documentFormat ??
+          detectDocumentFormat(
+            isStream ? await document.peek(PDF_MAGIC_LENGTH, signal) : document,
+          );
         const groups = this.buildPrintGroups(options, documentFormat);
-        return this.executeWithSignal(
-          Operation.PrintJob,
-          groups,
-          docBytes,
-          options,
-          effectiveSignal,
-        );
+        const route = this.openRoute(options);
+        if (isStream) await this.checkJob(groups, route, signal);
+        return this.send(Operation.PrintJob, groups, document, route, signal);
       },
     );
 
     const jobAttrs = getGroups(response, DelimiterTag.JobAttributes)[0] ?? {};
-    const statusMessage = extractStatusMessage(response);
-    const unsupportedAttributes = extractUnsupportedAttributes(response);
-
-    return {
-      ...parseJobAttributes(jobAttrs),
-      statusCode: response.statusCode,
-      statusName: statusName(response.statusCode),
-      ...(statusMessage !== undefined ? { statusMessage } : {}),
-      ...(unsupportedAttributes !== undefined ? { unsupportedAttributes } : {}),
-      response,
-    };
+    return { ...parseJobAttributes(jobAttrs), ...resultOf(response) };
   }
 
   /**
    * Validate job attributes without printing (`Validate-Job`).
    */
-  async validate(options: ValidateOptions = {}): Promise<ValidateResult> {
-    const groups = this.buildPrintGroups(options, options.documentFormat);
-    const response = await this.execute(
-      Operation.ValidateJob,
-      groups,
-      undefined,
-      options,
+  async validate(options: PrintOptions = {}): Promise<IppResult> {
+    return resultOf(
+      await this.execute(
+        Operation.ValidateJob,
+        this.buildPrintGroups(options, options.documentFormat),
+        undefined,
+        options,
+      ),
     );
-    const statusMessage = extractStatusMessage(response);
-    const unsupportedAttributes = extractUnsupportedAttributes(response);
-
-    return {
-      statusCode: response.statusCode,
-      statusName: statusName(response.statusCode),
-      ...(statusMessage !== undefined ? { statusMessage } : {}),
-      ...(unsupportedAttributes !== undefined ? { unsupportedAttributes } : {}),
-      response,
-    };
   }
 
   /**
    * List jobs on the printer (`Get-Jobs`). Always returns an array.
    */
   async jobs(options: GetJobsOptions = {}): Promise<IppJob[]> {
-    const opAttrs: Record<string, IppAttributesInput[string]> = {
-      "attributes-charset": this.charset,
-      "attributes-natural-language": this.language,
-      "printer-uri": this.uri,
-    };
-    const user = options.requestingUserName ?? this.requestingUserName;
-    if (user !== undefined) opAttrs["requesting-user-name"] = user;
+    const opAttrs = this.operationAttributes(options);
     if (options.limit !== undefined) opAttrs["limit"] = options.limit;
     opAttrs["requested-attributes"] =
       options.requestedAttributes !== undefined &&
@@ -1129,34 +1172,25 @@ export class Printer {
   }
 
   /**
-   * Fetch attributes for a single job (`Get-Job-Attributes`).
+   * Fetch one job's attributes (`Get-Job-Attributes`): the ones named, or all.
    */
+  job(
+    id: number | string,
+    names?: readonly string[],
+    options?: GetJobAttributesOptions,
+  ): Promise<JobResult>;
+  job(
+    id: number | string,
+    options: GetJobAttributesOptions,
+  ): Promise<JobResult>;
   async job(
     id: number | string,
     namesOrOptions?: readonly string[] | GetJobAttributesOptions,
     maybeOptions?: GetJobAttributesOptions,
   ): Promise<JobResult> {
-    let names: readonly string[] | undefined;
-    let options: GetJobAttributesOptions;
-
-    if (Array.isArray(namesOrOptions)) {
-      names = namesOrOptions;
-      options = maybeOptions ?? {};
-    } else if (namesOrOptions !== undefined) {
-      const opts = namesOrOptions as GetJobAttributesOptions;
-      names = opts.requestedAttributes;
-      options = opts;
-    } else {
-      options = maybeOptions ?? {};
-      names = options.requestedAttributes;
-    }
-
-    const opAttrs = this.buildJobTargetAttributes(id);
-    const user = options.requestingUserName ?? this.requestingUserName;
-    if (user !== undefined) opAttrs["requesting-user-name"] = user;
-    if (names !== undefined && names.length > 0) {
-      opAttrs["requested-attributes"] = names;
-    }
+    const [names, options] = splitNames(namesOrOptions, maybeOptions);
+    const opAttrs = this.operationAttributes(options, this.jobTarget(id));
+    if (names.length > 0) opAttrs["requested-attributes"] = names;
 
     const response = await this.execute(
       Operation.GetJobAttributes,
@@ -1166,17 +1200,7 @@ export class Printer {
     );
 
     const jobAttrs = getGroups(response, DelimiterTag.JobAttributes)[0] ?? {};
-    const statusMessage = extractStatusMessage(response);
-    const unsupportedAttributes = extractUnsupportedAttributes(response);
-
-    return {
-      ...parseJobAttributes(jobAttrs),
-      statusCode: response.statusCode,
-      statusName: statusName(response.statusCode),
-      ...(statusMessage !== undefined ? { statusMessage } : {}),
-      ...(unsupportedAttributes !== undefined ? { unsupportedAttributes } : {}),
-      response,
-    };
+    return { ...parseJobAttributes(jobAttrs), ...resultOf(response) };
   }
 
   /**
@@ -1185,31 +1209,26 @@ export class Printer {
   async cancel(
     id: number | string,
     options: CancelJobOptions = {},
-  ): Promise<CancelResult> {
-    const opAttrs = this.buildJobTargetAttributes(id);
-    const user = options.requestingUserName ?? this.requestingUserName;
-    if (user !== undefined) opAttrs["requesting-user-name"] = user;
+  ): Promise<IppResult> {
+    const opAttrs = this.operationAttributes(options, this.jobTarget(id));
     if (options.message !== undefined) opAttrs["message"] = options.message;
 
-    const response = await this.execute(
-      Operation.CancelJob,
-      [{ tag: DelimiterTag.OperationAttributes, attributes: opAttrs }],
-      undefined,
-      options,
+    return resultOf(
+      await this.execute(
+        Operation.CancelJob,
+        [{ tag: DelimiterTag.OperationAttributes, attributes: opAttrs }],
+        undefined,
+        options,
+      ),
     );
-
-    const statusMessage = extractStatusMessage(response);
-    return {
-      statusCode: response.statusCode,
-      statusName: statusName(response.statusCode),
-      ...(statusMessage !== undefined ? { statusMessage } : {}),
-      response,
-    };
   }
 
   /**
    * Raw IPP escape hatch for any operation (including Create-Job, Send-Document,
    * CUPS-Get-Printers, CUPS-Get-Default, etc.).
+   *
+   * A stream can only be sent once, so with one a redirect or a refused IPP
+   * version is an error here rather than a retry.
    */
   async execute(
     operation: number,
@@ -1217,37 +1236,40 @@ export class Printer {
     data?: IppDocumentData,
     options: IppRequestOptions = {},
   ): Promise<IppDecodedResponse> {
-    return this.withRequestLifecycle(options, async (effectiveSignal) => {
-      const payload =
-        data !== undefined
-          ? await readDocumentData(data, effectiveSignal)
-          : undefined;
-      return this.executeWithSignal(
-        operation,
-        groups,
-        payload,
-        options,
-        effectiveSignal,
-      );
-    });
+    const send = (
+      document: OutgoingDocument | undefined,
+      signal: IppAbortSignal | undefined,
+    ): Promise<IppDecodedResponse> =>
+      this.send(operation, groups, document, this.openRoute(options), signal);
+    return data !== undefined
+      ? this.withDocument(data, options, send)
+      : this.withRequestLifecycle(options, (signal) => send(undefined, signal));
   }
 
-  private buildJobTargetAttributes(
-    id: number | string,
+  /** The attributes every request starts with, in RFC 8011 §4.1.4's order. */
+  private operationAttributes(
+    options: { readonly requestingUserName?: string },
+    target: IppAttributesInput = { "printer-uri": this.uri },
   ): Record<string, IppAttributesInput[string]> {
-    const opAttrs: Record<string, IppAttributesInput[string]> = {
-      "attributes-charset": this.charset,
+    const user = options.requestingUserName ?? this.requestingUserName;
+    return {
+      "attributes-charset": CHARSET,
       "attributes-natural-language": this.language,
+      ...target,
+      ...(user !== undefined ? { "requesting-user-name": user } : {}),
     };
+  }
+
+  private jobTarget(id: number | string): IppAttributesInput {
     if (typeof id === "number") {
       if (!Number.isInteger(id) || id < 1 || id > MAX_INT32) {
         throw new RangeError(
           `Invalid job id ${id}: expected integer in 1..${MAX_INT32}`,
         );
       }
-      opAttrs["printer-uri"] = this.uri;
-      opAttrs["job-id"] = id;
-    } else if (typeof id === "string") {
+      return { "printer-uri": this.uri, "job-id": id };
+    }
+    if (typeof id === "string") {
       if (/^[0-9]+$/.test(id)) {
         const numericId = Number(id);
         if (!Number.isInteger(numericId) || numericId < 1 || numericId > MAX_INT32) {
@@ -1255,35 +1277,25 @@ export class Printer {
             `Invalid job id "${id}": expected integer in 1..${MAX_INT32}`,
           );
         }
-        opAttrs["printer-uri"] = this.uri;
-        opAttrs["job-id"] = numericId;
-      } else {
-        try {
-          new URL(id);
-        } catch {
-          throw new TypeError(
-            `Invalid job identifier "${id}": expected a positive integer job-id or an absolute job URI`,
-          );
-        }
-        opAttrs["job-uri"] = id;
+        return { "printer-uri": this.uri, "job-id": numericId };
       }
-    } else {
-      throw new TypeError("Job id must be a positive integer or absolute job URI string");
+      try {
+        new URL(id);
+      } catch {
+        throw new TypeError(
+          `Invalid job identifier "${id}": expected a positive integer job-id or an absolute job URI`,
+        );
+      }
+      return { "job-uri": id };
     }
-    return opAttrs;
+    throw new TypeError("Job id must be a positive integer or absolute job URI string");
   }
 
   private buildPrintGroups(
     options: PrintOptions,
     documentFormat: string | undefined,
   ): IppAttributeGroupInput[] {
-    const opAttrs: Record<string, IppAttributesInput[string]> = {
-      "attributes-charset": this.charset,
-      "attributes-natural-language": this.language,
-      "printer-uri": this.uri,
-    };
-    const user = options.requestingUserName ?? this.requestingUserName;
-    if (user !== undefined) opAttrs["requesting-user-name"] = user;
+    const opAttrs = this.operationAttributes(options);
     if (options.jobName !== undefined) opAttrs["job-name"] = options.jobName;
     if (options.fidelity !== undefined) {
       opAttrs["ipp-attribute-fidelity"] = options.fidelity;
@@ -1342,7 +1354,7 @@ export class Printer {
         {
           tag: DelimiterTag.OperationAttributes,
           attributes: {
-            "attributes-charset": this.charset,
+            "attributes-charset": CHARSET,
             "attributes-natural-language": this.language,
           },
         },
@@ -1353,7 +1365,7 @@ export class Printer {
     const attrs = first.attributes;
     const charsetValue = hasOwnDefined(attrs, "attributes-charset")
       ? attrs["attributes-charset"]
-      : this.charset;
+      : CHARSET;
     const languageValue = hasOwnDefined(attrs, "attributes-natural-language")
       ? attrs["attributes-natural-language"]
       : this.language;
@@ -1460,190 +1472,226 @@ export class Printer {
     }
   }
 
-  private async executeWithSignal(
-    operation: number,
-    groups: readonly IppAttributeGroupInput[],
-    payload: Uint8Array | undefined,
+  /** Run `send` with the document ready, letting go of a stream if it fails. */
+  private async withDocument(
+    data: IppDocumentData,
     options: IppRequestOptions,
-    effectiveSignal: IppAbortSignal | undefined,
+    send: (
+      document: OutgoingDocument,
+      signal: IppAbortSignal | undefined,
+    ) => Promise<IppDecodedResponse>,
   ): Promise<IppDecodedResponse> {
-    const normalizedGroups = this.normalizeOperationGroups(groups);
-    const headers = buildRequestHeaders(
-      this.urlAuthorization,
-      this.baseHeaders,
-      options.headers,
-    );
-
-    const hasExplicitVersion = options.version !== undefined;
-    const initialVersion = hasExplicitVersion
-      ? parseVersion(options.version)
-      : this.currentVersion;
-
-    let decoded = await this.sendOnce(
-      operation,
-      normalizedGroups,
-      payload,
-      initialVersion,
-      headers,
-      effectiveSignal,
-    );
-
-    if (
-      decoded.statusCode === StatusCode.ServerErrorVersionNotSupported &&
-      isGreaterThanVersion11(initialVersion)
-    ) {
-      decoded = await this.sendOnce(
-        operation,
-        normalizedGroups,
-        payload,
-        FALLBACK_VERSION,
-        headers,
-        effectiveSignal,
+    if (!isReadableStreamLike(data)) {
+      return this.withRequestLifecycle(options, async (signal) =>
+        send(await readBytes(data, signal), signal),
       );
-      if (
-        decoded.statusCode !== StatusCode.ServerErrorVersionNotSupported &&
-        !hasExplicitVersion
-      ) {
-        this.currentVersion = FALLBACK_VERSION;
-      }
     }
-
-    if (!isSuccessStatus(decoded.statusCode)) {
-      throw new IppError(decoded);
-    }
-
-    return decoded;
-  }
-
-  private async sendOnce(
-    operation: number,
-    groups: readonly IppAttributeGroupInput[],
-    payload: Uint8Array | undefined,
-    version: IppVersion,
-    requestHeaders: Record<string, string>,
-    effectiveSignal: IppAbortSignal | undefined,
-  ): Promise<IppDecodedResponse> {
-    const fetchFn = this.resolveFetch();
-    const requestId = this.allocateRequestId();
-    const encoded = encodeRequest({
-      version,
-      operation,
-      requestId,
-      groups,
-      ...(payload !== undefined ? { data: payload } : {}),
-    });
-    const body = toExactArrayBuffer(encoded);
-
-    let currentUrl = this.url;
-    let currentHeaders = requestHeaders;
-    let redirects = 0;
-
-    while (true) {
-      const init: IppFetchInit =
-        effectiveSignal !== undefined
-          ? {
-              method: "POST",
-              headers: currentHeaders,
-              body,
-              redirect: "manual",
-              signal: effectiveSignal,
-            }
-          : {
-              method: "POST",
-              headers: currentHeaders,
-              body,
-              redirect: "manual",
-            };
-
-      const res = await raceWithSignal(
-        fetchFn(currentUrl, init),
-        effectiveSignal,
+    const stream = new StreamDocument(data);
+    try {
+      const response = await this.withRequestLifecycle(options, (signal) =>
+        send(stream, signal),
       );
-
-      if (res.type === "opaqueredirect" || res.status === 0) {
-        await res.body?.cancel?.().catch(() => {});
-        throw new IppHttpError(
-          res.status,
-          res.statusText ?? "",
-          currentUrl,
-          "HTTP redirect not followable in this runtime (opaque redirect response)",
+      if (!stream.isRead) {
+        throw new IppError(
+          response,
+          `The printer answered ${statusName(response.statusCode)} before the whole document was sent`,
         );
       }
+      return response;
+    } catch (err) {
+      throw stream.fail(err);
+    }
+  }
 
-      if (REDIRECT_STATUSES.has(res.status)) {
-        const location = res.headers.get("location");
-        await res.body?.cancel?.().catch(() => {});
+  private openRoute(options: IppRequestOptions): Route {
+    return {
+      url: this.url,
+      headers: buildRequestHeaders(
+        this.urlAuthorization,
+        this.baseHeaders,
+        options.headers,
+      ),
+      version:
+        options.version !== undefined
+          ? parseVersion(options.version)
+          : this.currentVersion,
+      isOneOff: options.version !== undefined,
+    };
+  }
 
-        if (!location) {
-          throw new IppHttpError(
-            res.status,
-            res.statusText ?? "",
-            currentUrl,
-            `HTTP ${res.status} redirect missing Location header`,
-          );
-        }
+  /** Validate the job, leaving `route` where the printer took the request. */
+  private async checkJob(
+    groups: readonly IppAttributeGroupInput[],
+    route: Route,
+    signal: IppAbortSignal | undefined,
+  ): Promise<void> {
+    try {
+      await this.send(Operation.ValidateJob, groups, undefined, route, signal);
+    } catch (err) {
+      // Some printers don't do Validate-Job properly but print fine.
+      const isUnusable =
+        err instanceof IppError
+          ? err.statusCode === StatusCode.ServerErrorOperationNotSupported ||
+            err.statusCode === StatusCode.ClientErrorBadRequest
+          : err instanceof IppHttpError &&
+            UNUSABLE_CHECK_STATUSES.has(err.status);
+      if (!isUnusable) throw err;
+    }
+  }
 
-        if (redirects >= MAX_REDIRECTS) {
-          throw new IppHttpError(
-            res.status,
-            res.statusText ?? "",
-            currentUrl,
-            `Too many redirects (exceeded maximum of ${MAX_REDIRECTS})`,
-          );
-        }
+  /** Send a request, trying another IPP version if the printer refuses this one. */
+  private async send(
+    operation: number,
+    groups: readonly IppAttributeGroupInput[],
+    document: OutgoingDocument | undefined,
+    route: Route,
+    signal: IppAbortSignal | undefined,
+  ): Promise<IppDecodedResponse> {
+    const normalizedGroups = this.normalizeOperationGroups(groups);
+    const canResend = !(document instanceof StreamDocument);
+    const tried: IppVersion[] = [];
 
-        const prevParsed = new URL(currentUrl);
-        let nextParsed: URL;
-        try {
-          nextParsed = new URL(location, currentUrl);
-        } catch {
-          throw new IppHttpError(
-            res.status,
-            res.statusText ?? "",
-            currentUrl,
-            `HTTP ${res.status} redirect has invalid Location header`,
-          );
-        }
+    while (true) {
+      const version = route.version;
+      tried.push(version);
 
-        if (
-          nextParsed.protocol !== "http:" &&
-          nextParsed.protocol !== "https:"
-        ) {
-          throw new IppHttpError(
-            res.status,
-            res.statusText ?? "",
-            currentUrl,
-            `HTTP ${res.status} redirect to unsupported scheme "${nextParsed.protocol}"`,
-          );
-        }
-
-        nextParsed.username = "";
-        nextParsed.password = "";
-        nextParsed.hash = "";
-
-        if (!shouldKeepRedirectCredentials(prevParsed, nextParsed)) {
-          currentHeaders = stripSensitiveRedirectHeaders(currentHeaders);
-        }
-
-        currentUrl = nextParsed.href;
-        redirects += 1;
+      let response: IppDecodedResponse;
+      try {
+        response = await this.sendOnce(
+          operation,
+          normalizedGroups,
+          document,
+          route,
+          signal,
+        );
+      } catch (err) {
+        // Some printers older than IPP/2.0 answer it with HTTP 400 rather than
+        // server-error-version-not-supported.
+        const next =
+          err instanceof IppHttpError &&
+          err.status === 400 &&
+          canResend &&
+          !isSameVersion(version, this.acceptedVersion)
+            ? nextVersion(tried)
+            : undefined;
+        if (next === undefined) throw err;
+        route.version = next;
         continue;
       }
 
-      if (res.status < 200 || res.status >= 300) {
-        await res.body?.cancel?.().catch(() => {});
-        throw new IppHttpError(res.status, res.statusText ?? "", currentUrl);
+      if (response.statusCode !== StatusCode.ServerErrorVersionNotSupported) {
+        this.acceptedVersion = version;
+        if (!route.isOneOff) this.currentVersion = version;
+        if (!isSuccessStatus(response.statusCode)) throw new IppError(response);
+        return response;
       }
 
-      const buf = await raceWithSignal(res.arrayBuffer(), effectiveSignal);
-      const decoded = decodeResponse(buf);
-      if (decoded.requestId !== requestId) {
-        throw new IppDecodeError(
-          `Mismatched IPP response request-id: expected ${requestId}, got ${decoded.requestId}`,
-          4,
+      const next = nextVersion(tried, response.version);
+      if (next === undefined) throw new IppError(response);
+      if (!canResend) {
+        // Too late for this stream, but the next call starts where the printer asked.
+        if (!route.isOneOff) this.currentVersion = next;
+        throw new IppError(response);
+      }
+      route.version = next;
+    }
+  }
+
+  /** Send a request at `route.version`, following redirects. */
+  private async sendOnce(
+    operation: number,
+    groups: readonly IppAttributeGroupInput[],
+    document: OutgoingDocument | undefined,
+    route: Route,
+    signal: IppAbortSignal | undefined,
+  ): Promise<IppDecodedResponse> {
+    const fetchFn = this.resolveFetch();
+    const requestId = this.allocateRequestId();
+    const stream = document instanceof StreamDocument ? document : undefined;
+    const encoded = encodeRequest({
+      version: route.version,
+      operation,
+      requestId,
+      groups,
+      ...(document !== undefined && !(document instanceof StreamDocument)
+        ? { data: document }
+        : {}),
+    });
+
+    for (let redirects = 0; ; redirects++) {
+      const url = route.url;
+      const init: IppFetchInit = {
+        method: "POST",
+        headers: route.headers,
+        // The encoder's array is exactly the message, so its buffer is too.
+        body: stream?.body(encoded) ?? (encoded.buffer as ArrayBuffer),
+        ...(stream !== undefined ? { duplex: "half" } : {}),
+        redirect: "manual",
+        ...(signal !== undefined ? { signal } : {}),
+      };
+      const res = await raceWithSignal(fetchFn(url, init), signal);
+      const httpError = (message?: string): IppHttpError =>
+        new IppHttpError(res.status, res.statusText ?? "", url, message);
+
+      if (res.type !== "opaqueredirect" && res.status >= 200 && res.status < 300) {
+        const buf = await raceWithSignal(res.arrayBuffer(), signal);
+        const decoded = decodeResponse(buf);
+        // An error status stands without a matching request-id: a printer can
+        // refuse a request before it has read one.
+        if (
+          isSuccessStatus(decoded.statusCode) &&
+          decoded.requestId !== requestId
+        ) {
+          throw new IppDecodeError(
+            `Mismatched IPP response request-id: expected ${requestId}, got ${decoded.requestId}`,
+            4,
+          );
+        }
+        return decoded;
+      }
+
+      const location = res.headers.get("location");
+      await res.body?.cancel?.().catch(() => {});
+
+      if (res.type === "opaqueredirect" || res.status === 0) {
+        throw httpError(
+          "HTTP redirect not followable in this runtime (opaque redirect response)",
         );
       }
-      return decoded;
+      if (!REDIRECT_STATUSES.has(res.status)) throw httpError();
+      if (!location) {
+        throw httpError(`HTTP ${res.status} redirect missing Location header`);
+      }
+      if (redirects >= MAX_REDIRECTS) {
+        throw httpError(
+          `Too many redirects (exceeded maximum of ${MAX_REDIRECTS})`,
+        );
+      }
+
+      let next: URL;
+      try {
+        next = new URL(location, url);
+      } catch {
+        throw httpError(`HTTP ${res.status} redirect has invalid Location header`);
+      }
+      if (next.protocol !== "http:" && next.protocol !== "https:") {
+        throw httpError(
+          `HTTP ${res.status} redirect to unsupported scheme "${next.protocol}"`,
+        );
+      }
+      next.username = "";
+      next.password = "";
+      next.hash = "";
+      if (stream !== undefined) {
+        throw httpError(
+          `HTTP ${res.status} redirect to ${next.href}, but a stream can't be sent again`,
+        );
+      }
+
+      if (!shouldKeepRedirectCredentials(new URL(url), next)) {
+        route.headers = stripSensitiveRedirectHeaders(route.headers);
+      }
+      route.url = next.href;
     }
   }
 }

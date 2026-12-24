@@ -89,6 +89,21 @@ function assertAttrTag(group, name, expectedTag) {
   }
 }
 
+function versionsSent(mock) {
+  return mock.requests.map(
+    (r) => `${r.decoded.version.major}.${r.decoded.version.minor}`,
+  );
+}
+
+function streamOf(...chunks) {
+  return new ReadableStream({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(chunk);
+      controller.close();
+    },
+  });
+}
+
 describe("IPP Everywhere & RFC 8011 conformance suite", () => {
   it("RFC 8011 §4.1.2: echoes request-id on every operation and rejects mismatched or zero request-id", async () => {
     await withMockPrinter(async (mock) => {
@@ -143,7 +158,6 @@ describe("IPP Everywhere & RFC 8011 conformance suite", () => {
   it("RFC 8011 §4.1.4: sends attributes-charset then attributes-natural-language first on the wire for every operation", async () => {
     await withMockPrinter(async (mock) => {
       const printer = new Printer(mock.ippUrl, {
-        charset: "utf-8",
         language: "en-us",
         requestingUserName: "alice",
       });
@@ -400,7 +414,7 @@ describe("IPP Everywhere & RFC 8011 conformance suite", () => {
     });
   });
 
-  it("RFC 8011 §4.1.8 & PWG 5100.12: falls back to IPP/1.1 on server-error-version-not-supported and surfaces error when 1.1 is also rejected", async () => {
+  it("RFC 8011 §4.1.8 & PWG 5100.12: moves to a version the printer supports on server-error-version-not-supported and surfaces the error when that is also rejected", async () => {
     // Case 1: IPP/1.1-only printer falls back once and remembers 1.1
     await withMockPrinter({ supportedVersions: ["1.1"] }, async (mock) => {
       const printer = new Printer(mock.ippUrl);
@@ -442,8 +456,8 @@ describe("IPP Everywhere & RFC 8011 conformance suite", () => {
     });
 
     // Case 2: RFC 8011 §4.1.8 — same-major unsupported-minor (2.2) is accepted
-    // with the closest supported minor (2.0); different major (3.0) triggers
-    // 0x0503 fallback to 1.1 without mutating printer.version.
+    // with the closest supported minor (2.0); a different major (3.0) gets
+    // 0x0503 offering 2.0, which is used without changing printer.version.
     await withMockPrinter({ supportedVersions: ["1.1", "2.0"] }, async (mock) => {
       const printer = new Printer(mock.ippUrl);
 
@@ -463,27 +477,20 @@ describe("IPP Everywhere & RFC 8011 conformance suite", () => {
       });
       assert.equal(majorFallback.state, PrinterState.Idle);
       assert.deepEqual(printer.version, { major: 2, minor: 0 });
-      // Pins current client fallback behavior (always retries at 1.1 on 0x0503
-      // rather than adopting the version offered in the 0x0503 response).
-      assert.deepEqual(majorFallback.response.version, { major: 1, minor: 1 });
-      assert.deepEqual(
-        mock.requests.map((r) => `${r.decoded.version.major}.${r.decoded.version.minor}`),
-        ["2.2", "3.0", "1.1"],
-      );
+      assert.deepEqual(majorFallback.response.version, { major: 2, minor: 0 });
+      assert.deepEqual(versionsSent(mock), ["2.2", "3.0", "2.0"]);
 
-      // RFC 8011 §4.1.8: a 0.9 request receives 0x0503 with the closest supported version (1.1, not 2.0)
-      await assert.rejects(
-        () => printer.attributes(["printer-state"], { version: "0.9" }),
-        (err) => {
-          assert.ok(err instanceof IppError);
-          assert.equal(err.statusCode, StatusCode.ServerErrorVersionNotSupported);
-          assert.deepEqual(err.response.version, { major: 1, minor: 1 });
-          return true;
-        },
-      );
+      // A 0.9 request is offered the closest supported version (1.1, not 2.0)
+      const minorUpgrade = await printer.attributes(["printer-state"], {
+        version: "0.9",
+      });
+      assert.deepEqual(minorUpgrade.response.version, { major: 1, minor: 1 });
+      assert.deepEqual(printer.version, { major: 2, minor: 0 });
+      assert.deepEqual(versionsSent(mock).slice(3), ["0.9", "1.1"]);
     });
 
-    // Case 3: Printer rejecting both 2.0 and 1.1 with 0x0503 throws IppError after one retry
+    // Case 3: a printer that rejects 2.0, then the version it offered, then 1.1
+    // throws IppError
     await withMockPrinter({ supportedVersions: ["1.0"] }, async (mock) => {
       mock.setFault({
         ippStatus: StatusCode.ServerErrorVersionNotSupported,
@@ -500,16 +507,117 @@ describe("IPP Everywhere & RFC 8011 conformance suite", () => {
           return true;
         },
       );
-      assert.deepEqual(
-        mock.requests.map((r) => `${r.decoded.version.major}.${r.decoded.version.minor}`),
-        ["2.0", "1.1"],
-      );
+      assert.deepEqual(versionsSent(mock), ["2.0", "1.0", "1.1"]);
+      assert.deepEqual(printer.version, { major: 2, minor: 0 });
 
       // Explicit version 1.0 works directly once fault is cleared
       mock.clearFault();
       const ok = await printer.attributes(["printer-state"], { version: "1.0" });
       assert.equal(ok.state, PrinterState.Idle);
       assert.deepEqual(ok.response.version, { major: 1, minor: 0 });
+    });
+  });
+
+  it("RFC 8011 §4.1.8, ipp #23 and #101: uses the version a server-error-version-not-supported response offers, and remembers it", async () => {
+    // A 1.0-only printer offers 1.0, so 1.1 is never tried.
+    await withMockPrinter({ supportedVersions: ["1.0"] }, async (mock) => {
+      const printer = new Printer(mock.ippUrl);
+      const attrs = await printer.attributes(["printer-state"]);
+      assert.equal(attrs.state, PrinterState.Idle);
+      assert.deepEqual(printer.version, { major: 1, minor: 0 });
+      await printer.jobs();
+      assert.deepEqual(versionsSent(mock), ["2.0", "1.0", "1.0"]);
+    });
+
+    // The offer can be newer than what was sent.
+    await withMockPrinter({ supportedVersions: ["2.0"] }, async (mock) => {
+      const printer = new Printer(mock.ippUrl, { version: "1.1" });
+      await printer.attributes(["printer-state"]);
+      assert.deepEqual(printer.version, { major: 2, minor: 0 });
+      assert.deepEqual(versionsSent(mock), ["1.1", "2.0"]);
+    });
+
+    // A printer that only echoes the refused version still gets 1.1.
+    await withMockPrinter({ supportedVersions: ["1.1"] }, async (mock) => {
+      mock.nextResponse({
+        ippStatus: StatusCode.ServerErrorVersionNotSupported,
+        version: { major: 2, minor: 0 },
+      });
+      const printer = new Printer(mock.ippUrl);
+      await printer.attributes(["printer-state"]);
+      assert.deepEqual(printer.version, { major: 1, minor: 1 });
+      assert.deepEqual(versionsSent(mock), ["2.0", "1.1"]);
+    });
+  });
+
+  it("tries IPP/1.1 when a printer refuses the very version it offered", async () => {
+    const offers10 = {
+      ippStatus: StatusCode.ServerErrorVersionNotSupported,
+      version: { major: 1, minor: 0 },
+    };
+    for (const [version, sent] of [
+      ["2.0", ["2.0", "1.0", "1.1"]],
+      ["1.0", ["1.0", "1.1"]],
+    ]) {
+      await withMockPrinter({ supportedVersions: ["1.1"] }, async (mock) => {
+        for (let i = 1; i < sent.length; i++) mock.nextResponse(offers10);
+        const printer = new Printer(mock.ippUrl, { version });
+        const attrs = await printer.attributes(["printer-state"]);
+        assert.equal(attrs.state, PrinterState.Idle);
+        assert.deepEqual(versionsSent(mock), sent);
+        assert.deepEqual(printer.version, { major: 1, minor: 1 });
+      });
+    }
+  });
+
+  it("falls back to IPP/1.1 when an older printer answers IPP/2.0 with HTTP 400", async () => {
+    await withMockPrinter(
+      { supportedVersions: ["1.1"], unsupportedVersionHttpStatus: 400 },
+      async (mock) => {
+        const printer = new Printer(mock.ippUrl);
+        const job = await printer.print(PDF_BYTES, { jobName: "old-printer.pdf" });
+        assert.deepEqual(mock.getJob(job.id).data, PDF_BYTES);
+        assert.deepEqual(printer.version, { major: 1, minor: 1 });
+        await printer.jobs();
+        assert.deepEqual(versionsSent(mock), ["2.0", "1.1", "1.1"]);
+
+        // A stream arrives whole too, sent once, at the version that works.
+        const fresh = new Printer(mock.ippUrl);
+        const streamed = await fresh.print(
+          streamOf(PDF_BYTES.subarray(0, 9), PDF_BYTES.subarray(9)),
+        );
+        assert.deepEqual(mock.getJob(streamed.id).data, PDF_BYTES);
+        assert.deepEqual(
+          mock.requests
+            .slice(3)
+            .map((r) => [r.decoded.operation, r.decoded.version.major]),
+          [
+            [Operation.ValidateJob, 2],
+            [Operation.ValidateJob, 1],
+            [Operation.PrintJob, 1],
+          ],
+        );
+      },
+    );
+  });
+
+  it("reports an HTTP 400 that isn't about the version, without resending once a version has worked", async () => {
+    const isHttp400 = (err) => err instanceof IppHttpError && err.status === 400;
+    await withMockPrinter(async (mock) => {
+      const printer = new Printer(mock.ippUrl);
+      await printer.attributes(["printer-state"]);
+      mock.nextResponse({ httpStatus: 400 });
+      await assert.rejects(() => printer.print(PDF_BYTES), isHttp400);
+      assert.deepEqual(versionsSent(mock), ["2.0", "2.0"]);
+      assert.equal(mock.jobs.size, 0);
+
+      // With no version known to work, one retry, then the error.
+      mock.requests.length = 0;
+      mock.setFault({ httpStatus: 400 });
+      const fresh = new Printer(mock.ippUrl);
+      await assert.rejects(() => fresh.attributes(), isHttp400);
+      assert.deepEqual(versionsSent(mock), ["2.0", "1.1"]);
+      assert.deepEqual(fresh.version, { major: 2, minor: 0 });
     });
   });
 

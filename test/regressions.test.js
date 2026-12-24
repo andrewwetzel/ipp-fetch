@@ -252,6 +252,49 @@ describe("ipp regression suite", () => {
     ]);
   });
 
+  it("ipp #43: tags a collection, its members and its end exactly as RFC 8010 §3.1.6 lays them out", () => {
+    const ascii = (text) => Array.from(text, (ch) => ch.charCodeAt(0));
+    const encoded = encodeRequest({
+      operation: Operation.PrintJob,
+      requestId: 1,
+      groups: [
+        {
+          tag: DelimiterTag.JobAttributes,
+          attributes: {
+            "media-col": {
+              "media-size": { "x-dimension": 21000, "y-dimension": 29700 },
+              "media-type": ["stationery", "labels"],
+            },
+          },
+        },
+      ],
+    });
+    const expected = [
+      [2, 0, 0x00, 0x02, 0, 0, 0, 1], // IPP/2.0, Print-Job, request 1
+      [0x02], // job-attributes-tag
+      [0x34, 0, 9, ...ascii("media-col"), 0, 0], // begCollection
+      [0x4a, 0, 0, 0, 10, ...ascii("media-size")], // memberAttrName
+      [0x34, 0, 0, 0, 0], // begCollection, nested
+      [0x4a, 0, 0, 0, 11, ...ascii("x-dimension")],
+      [0x21, 0, 0, 0, 4, 0x00, 0x00, 0x52, 0x08], // integer 21000
+      [0x4a, 0, 0, 0, 11, ...ascii("y-dimension")],
+      [0x21, 0, 0, 0, 4, 0x00, 0x00, 0x74, 0x04], // integer 29700
+      [0x37, 0, 0, 0, 0], // endCollection
+      [0x4a, 0, 0, 0, 10, ...ascii("media-type")],
+      [0x44, 0, 0, 0, 10, ...ascii("stationery")], // keyword
+      [0x44, 0, 0, 0, 6, ...ascii("labels")], // additional value
+      [0x37, 0, 0, 0, 0], // endCollection
+      [0x03], // end-of-attributes-tag
+    ].flat();
+    assert.deepEqual(Array.from(encoded), expected);
+    assert.deepEqual(decodeRequest(encoded).groups[0].attributes["media-col"], [
+      {
+        "media-size": [{ "x-dimension": [21000], "y-dimension": [29700] }],
+        "media-type": ["stationery", "labels"],
+      },
+    ]);
+  });
+
   it("ipp #26, #48, and #104: out-of-band tags decode as exported typed values, never undefined", () => {
     const encoded = encodeResponse({
       statusCode: StatusCode.SuccessfulOkIgnoredOrSubstitutedAttributes,
