@@ -1,4 +1,4 @@
-import { getAttributeTag } from "./attributes.ts";
+import { resolveAttribute, type AttributeDefinition } from "./attributes.ts";
 import { toUint8Array } from "./binary.ts";
 import {
   DelimiterTag,
@@ -217,15 +217,17 @@ function inferTagFromJsValue(value: unknown, attrName: string): number {
 function resolveTagForUntagged(
   attrName: string,
   value: IppUntaggedInput,
+  def: AttributeDefinition | undefined,
 ): number {
   if (isOutOfBand(value)) return value.tag;
 
-  const registered = getAttributeTag(attrName);
-  if (registered === undefined) {
+  if (def === undefined) {
     return inferTagFromJsValue(value, attrName);
   }
+  const registered = def.tag;
 
-  // Allow textWithLanguage / nameWithLanguage on text* / name* attributes.
+  // Allow textWithLanguage / nameWithLanguage on text*, name*, and
+  // keyword | name attributes.
   if (
     registered === ValueTag.TextWithoutLanguage &&
     isIppTextWithLanguage(value)
@@ -233,7 +235,8 @@ function resolveTagForUntagged(
     return ValueTag.TextWithLanguage;
   }
   if (
-    registered === ValueTag.NameWithoutLanguage &&
+    (registered === ValueTag.NameWithoutLanguage ||
+      def.altTags?.includes(ValueTag.NameWithLanguage)) &&
     isIppTextWithLanguage(value)
   ) {
     return ValueTag.NameWithLanguage;
@@ -258,6 +261,7 @@ function writeTaggedRecord(
   wireName: string,
   value: unknown,
   depth: number,
+  def: AttributeDefinition | undefined,
 ): void {
   if (!Number.isInteger(tag) || tag < 0x10 || tag > 0xff) {
     throw new RangeError(
@@ -298,7 +302,12 @@ function writeTaggedRecord(
     writeAttributeName(writer, wireName);
     writer.writeUint16(0);
 
-    writeCollectionMembers(writer, value as IppCollectionInput, depth + 1);
+    writeCollectionMembers(
+      writer,
+      value as IppCollectionInput,
+      depth + 1,
+      def,
+    );
 
     writer.writeUint8(ValueTag.EndCollection);
     writer.writeUint16(0);
@@ -461,7 +470,9 @@ function writeSingleInput(
   wireName: string,
   input: IppAttributeSingleInput,
   depth: number,
+  parentDef: AttributeDefinition | undefined,
 ): void {
+  const def = resolveAttribute(attrName, parentDef, depth > 0);
   // Out-of-band values (IPP_* / outOfBand()) and raw { tag, raw } values
   // (including decoder fallbacks) take precedence over the registry so those
   // values round-trip even under registered collection names. Note that a
@@ -477,7 +488,7 @@ function writeSingleInput(
   // { tag: ValueTag.BegCollection, value } to encode a collection with those
   // exact member names.
   if (isOutOfBand(input)) {
-    writeTaggedRecord(writer, input.tag, attrName, wireName, input, depth);
+    writeTaggedRecord(writer, input.tag, attrName, wireName, input, depth, def);
     return;
   }
 
@@ -505,35 +516,58 @@ function writeSingleInput(
     return;
   }
 
-  if (getAttributeTag(attrName) === ValueTag.BegCollection) {
-    const colValue =
-      isTaggedValue(input) && input.tag === ValueTag.BegCollection
-        ? input.value
-        : input;
+  if (def?.tag === ValueTag.BegCollection) {
+    if (
+      isTaggedValue(input) &&
+      Number.isInteger(input.tag) &&
+      input.tag >= 0x10 &&
+      input.tag <= 0xff
+    ) {
+      writeTaggedRecord(
+        writer,
+        input.tag,
+        attrName,
+        wireName,
+        input.value,
+        depth,
+        def,
+      );
+      return;
+    }
     writeTaggedRecord(
       writer,
       ValueTag.BegCollection,
       attrName,
       wireName,
-      colValue,
+      input,
       depth,
+      def,
     );
     return;
   }
 
   if (isTaggedValue(input)) {
-    writeTaggedRecord(writer, input.tag, attrName, wireName, input.value, depth);
+    writeTaggedRecord(
+      writer,
+      input.tag,
+      attrName,
+      wireName,
+      input.value,
+      depth,
+      def,
+    );
     return;
   }
 
-  const tag = resolveTagForUntagged(attrName, input);
-  writeTaggedRecord(writer, tag, attrName, wireName, input, depth);
+  const tag = resolveTagForUntagged(attrName, input, def);
+  writeTaggedRecord(writer, tag, attrName, wireName, input, depth, def);
 }
 
 function writeCollectionMembers(
   writer: ByteWriter,
   collection: IppCollectionInput,
   depth: number,
+  parentDef: AttributeDefinition | undefined,
 ): void {
   for (const [memberName, memberInput] of Object.entries(collection)) {
     if (memberInput === undefined) continue;
@@ -549,7 +583,7 @@ function writeCollectionMembers(
     writer.writeString16(memberName, memberName, "name");
 
     for (const val of values) {
-      writeSingleInput(writer, memberName, "", val, depth);
+      writeSingleInput(writer, memberName, "", val, depth, parentDef);
     }
   }
 }
@@ -643,7 +677,14 @@ function encodeMessage(
       }
       for (let i = 0; i < values.length; i++) {
         const val = values[i]!;
-        writeSingleInput(writer, attrName, i === 0 ? attrName : "", val, 0);
+        writeSingleInput(
+          writer,
+          attrName,
+          i === 0 ? attrName : "",
+          val,
+          0,
+          undefined,
+        );
       }
     }
   }

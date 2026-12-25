@@ -150,6 +150,22 @@ function inspectDecodedValue(value, stats, maxInputBytes, forbiddenBuffer, depth
       );
       return;
     }
+    // Preserved mismatched wire tag on registered attribute: { tag, value }
+    if (
+      Object.keys(value).length === 2 &&
+      Object.prototype.hasOwnProperty.call(value, "tag") &&
+      Object.prototype.hasOwnProperty.call(value, "value") &&
+      typeof value.tag === "number"
+    ) {
+      inspectDecodedValue(
+        value.value,
+        stats,
+        maxInputBytes,
+        forbiddenBuffer,
+        depth,
+      );
+      return;
+    }
     // Resolution: { x, y, units }
     if (
       Object.prototype.hasOwnProperty.call(value, "units") &&
@@ -917,7 +933,7 @@ function genMessage(rng) {
 // ---------------------------------------------------------------------------
 
 describe("deterministic decoder fuzzer and property tests", () => {
-  it("no crash, no hang, no out-of-bounds read, and bounded output across fixture mutations", (t) => {
+  it("no crash, no hang, no input mutation, and bounded output across fixture mutations", (t) => {
     const fixtures = loadAllFixtures();
     const corpus = [...fixtures, ...buildSyntheticSeeds()].map((item) => ({
       name: item.name,
@@ -929,8 +945,8 @@ describe("deterministic decoder fuzzer and property tests", () => {
     const endCase = ONLY_CASE !== null ? ONLY_CASE + 1 : FUZZ_ITERATIONS;
 
     // Reusable sentinel buffer: mutated input sits at a non-zero byteOffset
-    // surrounded by 0xAA guard bytes so any OOB read or backing-buffer retention
-    // is caught immediately.
+    // surrounded by 0xAA guard bytes so backing-buffer retention or writes
+    // into adjacent guard bytes are caught immediately.
     const PAD = 32;
     const scratch = new Uint8Array(MAX_MUTATED_BYTES + PAD * 2);
     scratch.fill(0xaa);

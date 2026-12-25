@@ -20,7 +20,7 @@ import {
 import { GENERATED_FIXTURES } from "./support/fixture-builder.js";
 import { loadAllFixtures, loadFixture } from "./support/fixtures.js";
 
-describe("real-printer response fixtures", () => {
+describe("synthetic printer response fixtures", () => {
   it("loads at least 12 fixtures and matches builder output for generated files", () => {
     const all = loadAllFixtures();
     assert.ok(all.length >= 12, `Expected >= 12 fixtures, got ${all.length}`);

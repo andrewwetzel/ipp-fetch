@@ -1926,6 +1926,166 @@ describe("Printer URL mapping, auth, headers, and transport", () => {
     }
   });
 
+  it("rejects timeout values above 2^31 - 1 ms with a RangeError naming the limit", async () => {
+    // Upper bound (0x7fffffff) is valid; anything above overflows setTimeout.
+    const valid = new Printer("ipp://127.0.0.1:631/ipp/print", {
+      timeout: 0x7fffffff,
+    });
+    assert.equal(valid.uri, "ipp://127.0.0.1:631/ipp/print");
+
+    for (const badTimeout of [0x80000000, Number.MAX_SAFE_INTEGER]) {
+      assert.throws(
+        () => new Printer("ipp://127.0.0.1:631/ipp/print", { timeout: badTimeout }),
+        (err) => {
+          assert.ok(err instanceof RangeError);
+          assert.match(err.message, /2147483647|2\^31\s*-\s*1|0x7fffffff/i);
+          assert.match(err.message, /omit/i);
+          return true;
+        },
+      );
+    }
+
+    const printer = new Printer("ipp://127.0.0.1:631/ipp/print", {
+      fetch: async () => {
+        throw new Error("should not reach fetch");
+      },
+    });
+    await assert.rejects(
+      () => printer.attributes({ timeout: 2 ** 31 }),
+      (err) => {
+        assert.ok(err instanceof RangeError);
+        assert.match(err.message, /2147483647|2\^31\s*-\s*1|0x7fffffff/i);
+        assert.match(err.message, /omit/i);
+        return true;
+      },
+    );
+  });
+
+  it("strips userinfo credentials from job URIs in job() and cancel() and never echoes credentials on invalid URIs", async () => {
+    const seenJobUris = [];
+    await withMockServer(
+      (_req, res, rawBody) => {
+        const decoded = decodeRequest(rawBody);
+        seenJobUris.push(decoded.groups[0].attributes["job-uri"]?.[0]);
+        sendIpp(res, {
+          requestId: decoded.requestId,
+          statusCode: StatusCode.SuccessfulOk,
+          groups: [
+            okOpGroup(),
+            {
+              tag: DelimiterTag.JobAttributes,
+              attributes: {
+                "job-id": 1,
+                "job-state": JobState.Pending,
+                "job-state-reasons": "none",
+              },
+            },
+          ],
+        });
+      },
+      async ({ port }) => {
+        const printer = new Printer(`ipp://127.0.0.1:${port}/ipp/print`);
+        await printer.job(`ipp://u:secret@127.0.0.1:${port}/jobs/1`);
+        await printer.cancel(`ipp://u:secret@127.0.0.1:${port}/jobs/1`);
+        assert.deepEqual(seenJobUris, [
+          `ipp://127.0.0.1:${port}/jobs/1`,
+          `ipp://127.0.0.1:${port}/jobs/1`,
+        ]);
+        for (const uri of seenJobUris) {
+          assert.equal(uri.includes("secret"), false);
+          assert.equal(uri.includes("u:"), false);
+        }
+
+        // Unparseable / malformed job URIs with credentials must not leak them in errors.
+        for (const badCredUri of [
+          "ipp://u:secret@",
+          "ipp://u:secret@host:badport/jobs/1",
+          "not a uri ipp://u:secret@host/jobs/1",
+        ]) {
+          await assert.rejects(
+            () => printer.cancel(badCredUri),
+            (err) => {
+              assert.ok(err instanceof TypeError);
+              assert.equal(err.message.includes("secret"), false);
+              assert.equal(err.message.includes("u:"), false);
+              return true;
+            },
+          );
+          await assert.rejects(
+            () => printer.job(badCredUri),
+            (err) => {
+              assert.ok(err instanceof TypeError);
+              assert.equal(err.message.includes("secret"), false);
+              assert.equal(err.message.includes("u:"), false);
+              return true;
+            },
+          );
+        }
+      },
+    );
+  });
+
+  it("passes an AbortSignal to injected fetch that aborts on timeout and caller abort", async () => {
+    // 1. Timeout aborts the signal delivered to injected fetch
+    let timeoutSignal;
+    let timeoutSignalAbortedEvent = false;
+    const timeoutPrinter = new Printer("ipp://printer.local/ipp/print", {
+      fetch: (_url, init) =>
+        new Promise((_resolve, reject) => {
+          timeoutSignal = init?.signal;
+          assert.ok(timeoutSignal !== undefined, "expected signal passed to fetch");
+          assert.equal(timeoutSignal.aborted, false);
+          timeoutSignal.addEventListener(
+            "abort",
+            () => {
+              timeoutSignalAbortedEvent = true;
+              reject(timeoutSignal.reason ?? new Error("aborted"));
+            },
+            { once: true },
+          );
+        }),
+    });
+
+    await assert.rejects(
+      () => timeoutPrinter.attributes({ timeout: 30 }),
+      (err) => err instanceof Error && err.name === "TimeoutError",
+    );
+    assert.equal(timeoutSignal.aborted, true);
+    assert.equal(timeoutSignalAbortedEvent, true);
+
+    // 2. Caller AbortController aborts the signal delivered to injected fetch
+    let callerFetchSignal;
+    let callerFetchAbortedEvent = false;
+    const callerController = new AbortController();
+    const abortPrinter = new Printer("ipp://printer.local/ipp/print", {
+      fetch: (_url, init) =>
+        new Promise((_resolve, reject) => {
+          callerFetchSignal = init?.signal;
+          assert.ok(
+            callerFetchSignal !== undefined,
+            "expected signal passed to fetch",
+          );
+          assert.equal(callerFetchSignal.aborted, false);
+          callerFetchSignal.addEventListener(
+            "abort",
+            () => {
+              callerFetchAbortedEvent = true;
+              reject(callerFetchSignal.reason ?? new Error("aborted"));
+            },
+            { once: true },
+          );
+          queueMicrotask(() => callerController.abort(new Error("caller stop")));
+        }),
+    });
+
+    await assert.rejects(
+      () => abortPrinter.attributes({ signal: callerController.signal }),
+      /caller stop/,
+    );
+    assert.equal(callerFetchSignal.aborted, true);
+    assert.equal(callerFetchAbortedEvent, true);
+  });
+
   it("job and cancel accept only ipp:, ipps:, http:, and https: job-uri schemes", async () => {
     const seenUris = [];
     const printer = new Printer("ipp://printer.local/ipp/print", {

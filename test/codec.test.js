@@ -1224,4 +1224,87 @@ describe("round-trips for every IPP syntax", () => {
       assert.throws(() => decodeResponse(bad), TypeError);
     }
   });
+
+  it("preserves mismatched wire tags on registered attributes as { tag, value } across decode -> encode", () => {
+    const resOctets = Uint8Array.from([0x01, 0x02, 0x03, 0x04]);
+    const wire = encodeResponse({
+      statusCode: StatusCode.SuccessfulOk,
+      requestId: 55,
+      groups: [
+        {
+          tag: DelimiterTag.OperationAttributes,
+          attributes: {
+            "attributes-charset": "utf-8",
+            "attributes-natural-language": "en-us",
+            "document-format": {
+              tag: ValueTag.Keyword,
+              value: "application/pdf",
+            },
+          },
+        },
+        {
+          tag: DelimiterTag.PrinterAttributes,
+          attributes: {
+            "printer-state": { tag: ValueTag.Integer, value: 3 },
+            "printer-resolution-default": [
+              { tag: ValueTag.OctetString, value: resOctets },
+              { tag: ValueTag.Keyword, value: "high" },
+            ],
+            "media-col": { tag: ValueTag.Keyword, value: "none" },
+            copies: {
+              tag: ValueTag.BegCollection,
+              value: { "x-note": "col-under-scalar" },
+            },
+            "media-col-default": {
+              "media-size": {
+                "x-dimension": { tag: ValueTag.Keyword, value: "auto" },
+                "y-dimension": 27940,
+              },
+            },
+          },
+        },
+      ],
+    });
+
+    const decoded = decodeResponse(wire);
+    const opAttrs = decoded.groups[0].attributes;
+    const printerAttrs = decoded.groups[1].attributes;
+
+    assert.deepEqual(opAttrs["document-format"], [
+      { tag: ValueTag.Keyword, value: "application/pdf" },
+    ]);
+    assert.deepEqual(printerAttrs["printer-state"], [
+      { tag: ValueTag.Integer, value: 3 },
+    ]);
+    assert.deepEqual(printerAttrs["printer-resolution-default"], [
+      { tag: ValueTag.OctetString, value: resOctets },
+      { tag: ValueTag.Keyword, value: "high" },
+    ]);
+    assert.deepEqual(printerAttrs["media-col"], [
+      { tag: ValueTag.Keyword, value: "none" },
+    ]);
+    assert.deepEqual(printerAttrs["copies"], [
+      { tag: ValueTag.BegCollection, value: { "x-note": ["col-under-scalar"] } },
+    ]);
+    assert.deepEqual(printerAttrs["media-col-default"], [
+      {
+        "media-size": [
+          {
+            "x-dimension": [{ tag: ValueTag.Keyword, value: "auto" }],
+            "y-dimension": [27940],
+          },
+        ],
+      },
+    ]);
+
+    const reencoded = encodeResponse({
+      version: decoded.version,
+      statusCode: decoded.statusCode,
+      requestId: decoded.requestId,
+      groups: decoded.groups,
+      data: decoded.data,
+    });
+    assert.deepEqual(reencoded, wire);
+    assert.deepEqual(decodeResponse(reencoded), decoded);
+  });
 });

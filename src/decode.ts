@@ -1,3 +1,4 @@
+import { resolveAttribute, type AttributeDefinition } from "./attributes.ts";
 import { toUint8Array } from "./binary.ts";
 import {
   DelimiterTag,
@@ -17,6 +18,7 @@ import {
   type IppDecodedMessage,
   type IppDecodedRequest,
   type IppDecodedResponse,
+  type IppDecodedTaggedValue,
   type IppDecodedValue,
 } from "./types.ts";
 
@@ -153,6 +155,7 @@ function decodeCollection(
   cursor: Cursor,
   startOffset: number,
   depth: number,
+  parentDef: AttributeDefinition | undefined,
 ): IppDecodedCollection {
   if (depth >= MAX_COLLECTION_DEPTH) {
     throw new IppDecodeError(
@@ -231,11 +234,13 @@ function decodeCollection(
 
     const decoded = decodeValue(
       cursor,
+      currentMemberName,
       tag,
       tagOffset,
       valueBytes,
       valueStart,
       depth + 1,
+      parentDef,
     );
     appendAttr(members, currentMemberName, decoded);
     currentMemberHasValue = true;
@@ -247,13 +252,55 @@ function decodeCollection(
   );
 }
 
+function matchesRegisteredTag(
+  def: AttributeDefinition,
+  wireTag: number,
+): boolean {
+  if (wireTag === def.tag) return true;
+  if (def.altTags !== undefined && def.altTags.includes(wireTag as ValueTag)) {
+    return true;
+  }
+  if (
+    def.tag === ValueTag.TextWithoutLanguage &&
+    wireTag === ValueTag.TextWithLanguage
+  ) {
+    return true;
+  }
+  if (
+    def.tag === ValueTag.NameWithoutLanguage &&
+    wireTag === ValueTag.NameWithLanguage
+  ) {
+    return true;
+  }
+  if (
+    def.tag === ValueTag.Integer &&
+    wireTag === ValueTag.RangeOfInteger
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function maybeTag(
+  def: AttributeDefinition | undefined,
+  tag: number,
+  value: IppDecodedTaggedValue["value"],
+): IppDecodedValue {
+  if (def === undefined || matchesRegisteredTag(def, tag)) {
+    return value;
+  }
+  return { tag, value };
+}
+
 function decodeValue(
   cursor: Cursor,
+  attrName: string,
   tag: number,
   tagOffset: number,
   valueBytes: Uint8Array,
   valueStart: number,
   depth: number,
+  parentDef: AttributeDefinition | undefined,
 ): IppDecodedValue {
   if (isOutOfBandTag(tag)) {
     // Real printers occasionally attach stray payload bytes to out-of-band tags;
@@ -261,11 +308,13 @@ function decodeValue(
     return outOfBand(tag);
   }
 
+  const def = resolveAttribute(attrName, parentDef, depth > 0);
+
   if (tag === ValueTag.Integer || tag === ValueTag.Enum) {
     if (valueBytes.byteLength !== 4) {
       return { tag, raw: valueBytes.slice() };
     }
-    return cursor.view.getInt32(valueStart, false);
+    return maybeTag(def, tag, cursor.view.getInt32(valueStart, false));
   }
 
   if (tag === ValueTag.Boolean) {
@@ -276,15 +325,16 @@ function decodeValue(
     if (flag !== 0 && flag !== 1) {
       return { tag, raw: valueBytes.slice() };
     }
-    return flag === 1;
+    return maybeTag(def, tag, flag === 1);
   }
 
   if (tag === ValueTag.OctetString) {
-    return valueBytes.slice();
+    return maybeTag(def, tag, valueBytes.slice());
   }
 
   if (tag === ValueTag.DateTime) {
-    return decodeDateTime(cursor.view, valueBytes, valueStart);
+    const dt = decodeDateTime(cursor.view, valueBytes, valueStart);
+    return dt instanceof Date ? maybeTag(def, tag, dt) : dt;
   }
 
   if (tag === ValueTag.Resolution) {
@@ -297,7 +347,11 @@ function decodeValue(
     if (x <= 0 || y <= 0 || (unitCode !== 3 && unitCode !== 4)) {
       return { tag, raw: valueBytes.slice() };
     }
-    return { x, y, units: unitCode === 3 ? "dpi" : "dpcm" };
+    return maybeTag(def, tag, {
+      x,
+      y,
+      units: unitCode === 3 ? "dpi" : "dpcm",
+    });
   }
 
   if (tag === ValueTag.RangeOfInteger) {
@@ -306,7 +360,7 @@ function decodeValue(
     }
     const min = cursor.view.getInt32(valueStart, false);
     const max = cursor.view.getInt32(valueStart + 4, false);
-    return { min, max };
+    return maybeTag(def, tag, { min, max });
   }
 
   if (tag === ValueTag.BegCollection) {
@@ -316,7 +370,7 @@ function decodeValue(
         valueStart,
       );
     }
-    return decodeCollection(cursor, tagOffset, depth);
+    return maybeTag(def, tag, decodeCollection(cursor, tagOffset, depth, def));
   }
 
   if (
@@ -342,14 +396,18 @@ function decodeValue(
     const value = cursor.text.decode(
       valueBytes.subarray(textLenOffset + 2, textLenOffset + 2 + textLength),
     );
-    return { lang, value };
+    return maybeTag(def, tag, { lang, value });
   }
 
   if (isCharacterStringTag(tag)) {
     const localized =
       tag === ValueTag.TextWithoutLanguage ||
       tag === ValueTag.NameWithoutLanguage;
-    return (localized ? cursor.text : utf8Decoder).decode(valueBytes);
+    return maybeTag(
+      def,
+      tag,
+      (localized ? cursor.text : utf8Decoder).decode(valueBytes),
+    );
   }
 
   // Unknown value tag code: preserve tag and raw bytes verbatim.
@@ -367,6 +425,14 @@ function decodeValue(
  * - A malformed value of a known syntax decodes as `{ tag, raw }` without
  *   throwing, and any payload bytes on out-of-band tags are dropped.
  * - Text and name values are read in the message's `attributes-charset`.
+ * - When a registered attribute arrives with a wire tag outside its registered
+ *   syntax, `decode` preserves the wire tag as `{ tag, value }` so re-encoding
+ *   keeps it intact. Values matching the registered syntax decode as plain JS
+ *   values and re-encode by the registry: in particular, a
+ *   `nameWithoutLanguage` (0x42) value under a `keyword | name` attribute
+ *   decodes as a plain `string` and re-encodes as `keyword` (0x44) (whereas
+ *   `nameWithLanguage` decodes as `{ lang, value }` and re-encodes as
+ *   `nameWithLanguage`), and unregistered attributes re-encode by JS type.
  */
 export function decode(input: IppBinaryInput): IppDecodedMessage {
   const bytes = toUint8Array(input, "IPP message input");
@@ -458,11 +524,13 @@ export function decode(input: IppBinaryInput): IppDecodedMessage {
 
     const decoded = decodeValue(
       cursor,
+      attrName,
       tag,
       tagOffset,
       valueBytes,
       valueStart,
       0,
+      undefined,
     );
     appendAttr(currentAttrs, attrName, decoded);
     if (

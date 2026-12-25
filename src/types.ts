@@ -57,6 +57,24 @@ export interface IppTaggedValue {
   readonly value: IppUntaggedInput;
 }
 
+/**
+ * Decoded value whose wire tag differed from the attribute's registered
+ * syntax; wrapping preserves the original wire tag across decode -> encode.
+ */
+export interface IppDecodedTaggedValue {
+  readonly tag: number;
+  readonly value:
+    | string
+    | number
+    | boolean
+    | Date
+    | Uint8Array
+    | IppRange
+    | IppResolution
+    | IppTextWithLanguage
+    | IppDecodedCollection;
+}
+
 export type IppDecodedValue =
   | string
   | number
@@ -68,6 +86,7 @@ export type IppDecodedValue =
   | IppTextWithLanguage
   | IppOutOfBand
   | IppUnknownValue
+  | IppDecodedTaggedValue
   | IppDecodedCollection;
 
 export interface IppDecodedCollection {

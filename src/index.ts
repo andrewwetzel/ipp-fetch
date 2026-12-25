@@ -14,7 +14,47 @@ export {
   statusName,
 } from "./operations.ts";
 
-export { ATTRIBUTE_TAGS, getAttributeTag } from "./attributes.ts";
+export {
+  ATTRIBUTES,
+  ATTRIBUTE_TAGS,
+  getAttribute,
+  getAttributeTag,
+  resolveAttribute,
+  type AttributeDefinition,
+  type AttributeSpec,
+} from "./attributes.ts";
+
+export {
+  CLIENT_TYPE_ENUM,
+  DOCUMENT_STATE_ENUM,
+  ENUM_TABLES,
+  FINISHINGS_ENUM,
+  Finishings,
+  JOB_COLLATION_TYPE_ENUM,
+  JOB_STATE_ENUM,
+  JOB_STATE_REASONS,
+  MEDIA_SOURCE_FEED_ORIENTATION_ENUM,
+  OPERATIONS_SUPPORTED_ENUM,
+  ORIENTATION_REQUESTED_ENUM,
+  Orientation,
+  PRINTER_STATE_ENUM,
+  PRINTER_STATE_REASONS,
+  PRINTER_TYPE_BITS,
+  PRINTER_WIFI_STATE_ENUM,
+  PRINT_QUALITY_ENUM,
+  PrintQuality,
+  PrinterType,
+  PrinterWifiState,
+  RESOURCE_STATE_ENUM,
+  enumName,
+  enumNames,
+  enumValue,
+  printerTypeFlags,
+  withEnumNames,
+  type FinishingName,
+  type OrientationName,
+  type PrintQualityName,
+} from "./enums.ts";
 
 export {
   IPP_ADMIN_DEFINE,
@@ -38,6 +78,7 @@ export {
   type IppDecodedMessage,
   type IppDecodedRequest,
   type IppDecodedResponse,
+  type IppDecodedTaggedValue,
   type IppDecodedValue,
   type IppMessageInput,
   type IppOutOfBand,

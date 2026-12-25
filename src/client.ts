@@ -1,18 +1,34 @@
+import { resolveAttribute, type AttributeDefinition } from "./attributes.ts";
 import { isBinaryInput, toUint8Array } from "./binary.ts";
 import { decodeResponse, getGroups } from "./decode.ts";
 import { encodeRequest } from "./encode.ts";
+import {
+  enumNames,
+  enumValue,
+  withEnumNames,
+  type FinishingName,
+  type OrientationName,
+  type PrintQualityName,
+} from "./enums.ts";
 import { Operation, StatusCode, isSuccessStatus, statusName } from "./operations.ts";
-import { DelimiterTag } from "./tags.ts";
+import { DelimiterTag, ValueTag } from "./tags.ts";
 import {
   IppDecodeError,
+  isOutOfBand,
   type IppAttributeGroupInput,
+  type IppAttributeInput,
+  type IppAttributeSingleInput,
   type IppAttributesInput,
   type IppBinaryInput,
+  type IppCollectionInput,
   type IppDecodedAttributes,
   type IppDecodedResponse,
+  type IppDecodedTaggedValue,
   type IppDecodedValue,
   type IppRange,
+  type IppTaggedValue,
   type IppTextWithLanguage,
+  type IppUnknownValue,
   type IppVersion,
 } from "./types.ts";
 
@@ -230,8 +246,15 @@ export interface PrintOptions extends IppRequestOptions {
   readonly sides?: PrintSides;
   readonly media?: string;
   readonly pageRanges?: IppRange | readonly IppRange[];
-  readonly printQuality?: number;
-  readonly orientation?: number;
+  /** Print quality enum value or readable name (`"draft"`, `"normal"`, `"high"`). */
+  readonly printQuality?: PrintQualityName | number;
+  /** Orientation enum value or readable name (`"portrait"`, `"landscape"`, `"reverse-landscape"`, `"reverse-portrait"`, `"none"`). */
+  readonly orientation?: OrientationName | number;
+  /** Finishings enum value(s) or readable name(s) (e.g. `"staple"`, `["staple", "punch"]`). */
+  readonly finishings?:
+    | FinishingName
+    | number
+    | readonly (FinishingName | number)[];
   readonly colorMode?: string;
   /**
    * Any other operation attribute, such as `compression`. Text is sent as UTF-8,
@@ -245,6 +268,12 @@ export interface PrintOptions extends IppRequestOptions {
 export interface GetPrinterAttributesOptions extends IppRequestOptions {
   readonly documentFormat?: string;
   readonly requestingUserName?: string;
+  /**
+   * When `true`, map known enum numbers in `result.attributes` to readable
+   * names (via `withEnumNames`). Unknown enum numbers stay numbers. Defaults
+   * to `false` so numeric enum values remain the default.
+   */
+  readonly enumNames?: boolean;
 }
 
 export type WhichJobs = "not-completed" | "completed" | "all" | (string & {});
@@ -255,10 +284,20 @@ export interface GetJobsOptions extends IppRequestOptions {
   readonly limit?: number;
   readonly requestedAttributes?: readonly string[];
   readonly requestingUserName?: string;
+  /**
+   * When `true`, map known enum numbers in each job's `attributes` to
+   * readable names (via `withEnumNames`). Defaults to `false`.
+   */
+  readonly enumNames?: boolean;
 }
 
 export interface GetJobAttributesOptions extends IppRequestOptions {
   readonly requestingUserName?: string;
+  /**
+   * When `true`, map known enum numbers in `result.attributes` to readable
+   * names (via `withEnumNames`). Defaults to `false`.
+   */
+  readonly enumNames?: boolean;
 }
 
 export interface CancelJobOptions extends IppRequestOptions {
@@ -494,7 +533,33 @@ function validateTimeout(timeout: number | undefined): number | undefined {
       `Invalid timeout ${String(timeout)}: expected a positive finite number of milliseconds; omit timeout for no timeout`,
     );
   }
+  if (timeout > MAX_INT32) {
+    throw new RangeError(
+      `Invalid timeout ${String(timeout)}: exceeds maximum timer delay of ${MAX_INT32} ms (2^31 - 1); omit timeout for no timeout`,
+    );
+  }
   return timeout;
+}
+
+function sanitizeJobUri(raw: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new TypeError(
+      "Invalid job identifier: expected a positive integer job-id or an ipp:, ipps:, http:, or https: job URI",
+    );
+  }
+  if (
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    /^[a-z][a-z0-9+.-]*:\/\/@/i.test(raw)
+  ) {
+    parsed.username = "";
+    parsed.password = "";
+    return parsed.href;
+  }
+  return raw;
 }
 
 function collectHeaderEntries(
@@ -760,6 +825,219 @@ function detectDocumentFormat(bytes: Uint8Array): string {
   return "application/octet-stream";
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function isDecodedTaggedValue(
+  value: unknown,
+): value is IppDecodedTaggedValue {
+  if (!isPlainRecord(value)) return false;
+  const keys = Object.keys(value);
+  return (
+    keys.length === 2 &&
+    typeof value["tag"] === "number" &&
+    Object.prototype.hasOwnProperty.call(value, "value")
+  );
+}
+
+function isUnknownInputValue(value: unknown): value is IppUnknownValue {
+  if (!isPlainRecord(value)) return false;
+  const keys = Object.keys(value);
+  return (
+    keys.length === 2 &&
+    typeof value["tag"] === "number" &&
+    value["raw"] instanceof Uint8Array
+  );
+}
+
+function isTaggedInputValue(value: unknown): value is IppTaggedValue {
+  return isDecodedTaggedValue(value);
+}
+
+function isRangeInput(value: unknown): boolean {
+  if (!isPlainRecord(value)) return false;
+  const keys = Object.keys(value);
+  return (
+    keys.length === 2 &&
+    typeof value["min"] === "number" &&
+    typeof value["max"] === "number"
+  );
+}
+
+function isResolutionInput(value: unknown): boolean {
+  if (!isPlainRecord(value)) return false;
+  const keys = Object.keys(value);
+  return (
+    keys.length === 3 &&
+    typeof value["x"] === "number" &&
+    typeof value["y"] === "number" &&
+    (value["units"] === "dpi" || value["units"] === "dpcm")
+  );
+}
+
+function isTextWithLanguageInput(value: unknown): boolean {
+  if (!isPlainRecord(value)) return false;
+  const keys = Object.keys(value);
+  return (
+    keys.length === 2 &&
+    typeof value["lang"] === "string" &&
+    typeof value["value"] === "string"
+  );
+}
+
+function resolveEnumString(attrName: string, name: string): number {
+  const code = enumValue(attrName, name);
+  if (code !== undefined) return code;
+  const known = enumNames(attrName);
+  throw new RangeError(
+    `Unknown enum name "${name}" for attribute "${attrName}"; known names: ${known?.join(", ") ?? ""}`,
+  );
+}
+
+const MAX_ENUM_COLLECTION_DEPTH = 32;
+
+function resolveSingleEnumInput(
+  attrName: string,
+  val: IppAttributeSingleInput,
+  depth: number,
+  parentDef: AttributeDefinition | undefined,
+): IppAttributeSingleInput {
+  if (typeof val === "string") {
+    return enumNames(attrName) !== undefined
+      ? resolveEnumString(attrName, val)
+      : val;
+  }
+  if (
+    typeof val !== "object" ||
+    val === null ||
+    val instanceof Date ||
+    val instanceof Uint8Array ||
+    isOutOfBand(val) ||
+    isUnknownInputValue(val)
+  ) {
+    return val;
+  }
+
+  const def = resolveAttribute(attrName, parentDef, depth > 0);
+  const isRegisteredCollection = def?.tag === ValueTag.BegCollection;
+
+  if (isTaggedInputValue(val)) {
+    const validTag =
+      Number.isInteger(val.tag) && val.tag >= 0x10 && val.tag <= 0xff;
+    if (!isRegisteredCollection || validTag) {
+      if (
+        val.tag === ValueTag.Enum &&
+        typeof val.value === "string" &&
+        enumNames(attrName) !== undefined
+      ) {
+        return {
+          tag: ValueTag.Enum,
+          value: resolveEnumString(attrName, val.value),
+        };
+      }
+      if (val.tag === ValueTag.BegCollection && isPlainRecord(val.value)) {
+        return {
+          tag: ValueTag.BegCollection,
+          value: resolveCollectionEnumNames(
+            val.value as IppCollectionInput,
+            depth + 1,
+            def,
+          ),
+        };
+      }
+      return val;
+    }
+  }
+
+  if (
+    isPlainRecord(val) &&
+    (isRegisteredCollection ||
+      (!isRangeInput(val) &&
+        !isResolutionInput(val) &&
+        !isTextWithLanguageInput(val)))
+  ) {
+    return resolveCollectionEnumNames(val as IppCollectionInput, depth + 1, def);
+  }
+
+  return val;
+}
+
+function resolveAttributeEnumInput(
+  attrName: string,
+  input: IppAttributeInput,
+  depth: number,
+  parentDef: AttributeDefinition | undefined,
+): IppAttributeInput {
+  if (Array.isArray(input)) {
+    return input.map((item) =>
+      resolveSingleEnumInput(
+        attrName,
+        item as IppAttributeSingleInput,
+        depth,
+        parentDef,
+      ),
+    );
+  }
+  return resolveSingleEnumInput(
+    attrName,
+    input as IppAttributeSingleInput,
+    depth,
+    parentDef,
+  );
+}
+
+function setOwnProperty<T>(
+  target: Record<string, T>,
+  key: string,
+  value: T,
+): void {
+  if (key === "__proto__") {
+    Object.defineProperty(target, key, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  } else {
+    target[key] = value;
+  }
+}
+
+function resolveCollectionEnumNames(
+  collection: IppCollectionInput,
+  depth: number,
+  parentDef: AttributeDefinition | undefined,
+): IppCollectionInput {
+  if (depth >= MAX_ENUM_COLLECTION_DEPTH) return collection;
+  const out: Record<string, IppAttributeInput | undefined> = {};
+  for (const [k, v] of Object.entries(collection)) {
+    if (v === undefined) continue;
+    setOwnProperty(out, k, resolveAttributeEnumInput(k, v, depth, parentDef));
+  }
+  return out;
+}
+
+function resolveGroupEnumNames(
+  groups: readonly IppAttributeGroupInput[],
+): IppAttributeGroupInput[] {
+  return groups.map((group) => {
+    const out: Record<string, IppAttributeInput | undefined> = {};
+    for (const [k, v] of Object.entries(group.attributes)) {
+      if (v === undefined) continue;
+      setOwnProperty(out, k, resolveAttributeEnumInput(k, v, 0, undefined));
+    }
+    return { tag: group.tag, attributes: out };
+  });
+}
+
+function unwrapDecodedValue(
+  value: IppDecodedValue | undefined,
+): IppDecodedValue | undefined {
+  return isDecodedTaggedValue(value) ? value.value : value;
+}
 function isTextWithLanguage(
   value: IppDecodedValue,
 ): value is IppTextWithLanguage {
@@ -774,9 +1052,10 @@ function isTextWithLanguage(
 }
 
 function readTextValue(value: IppDecodedValue | undefined): string | undefined {
-  if (value === undefined) return undefined;
-  if (typeof value === "string") return value;
-  if (isTextWithLanguage(value)) return value.value;
+  const unwrapped = unwrapDecodedValue(value);
+  if (unwrapped === undefined) return undefined;
+  if (typeof unwrapped === "string") return unwrapped;
+  if (isTextWithLanguage(unwrapped)) return unwrapped.value;
   return undefined;
 }
 
@@ -809,7 +1088,8 @@ function readFirstNumber(
 ): number | undefined {
   const values = attrs?.[name];
   if (!values || values.length === 0) return undefined;
-  return typeof values[0] === "number" ? values[0] : undefined;
+  const unwrapped = unwrapDecodedValue(values[0]);
+  return typeof unwrapped === "number" ? unwrapped : undefined;
 }
 
 function readNumberArray(
@@ -820,7 +1100,8 @@ function readNumberArray(
   if (!values) return [];
   const out: number[] = [];
   for (const val of values) {
-    if (typeof val === "number") out.push(val);
+    const unwrapped = unwrapDecodedValue(val);
+    if (typeof unwrapped === "number") out.push(unwrapped);
   }
   return out;
 }
@@ -831,7 +1112,8 @@ function readFirstBoolean(
 ): boolean | undefined {
   const values = attrs?.[name];
   if (!values || values.length === 0) return undefined;
-  return typeof values[0] === "boolean" ? values[0] : undefined;
+  const unwrapped = unwrapDecodedValue(values[0]);
+  return typeof unwrapped === "boolean" ? unwrapped : undefined;
 }
 
 function extractStatusMessage(
@@ -883,9 +1165,9 @@ function parseSupplies(attrs: IppDecodedAttributes): PrinterSupply[] {
     const name = readTextValue(names?.[i]);
     const color = readTextValue(colors?.[i]);
     const type = readTextValue(types?.[i]);
-    const levelVal = levels?.[i];
-    const lowVal = lowLevels?.[i];
-    const highVal = highLevels?.[i];
+    const levelVal = unwrapDecodedValue(levels?.[i]);
+    const lowVal = unwrapDecodedValue(lowLevels?.[i]);
+    const highVal = unwrapDecodedValue(highLevels?.[i]);
     supplies.push({
       ...(name !== undefined ? { name } : {}),
       ...(color !== undefined ? { color } : {}),
@@ -898,7 +1180,10 @@ function parseSupplies(attrs: IppDecodedAttributes): PrinterSupply[] {
   return supplies;
 }
 
-function parseJobAttributes(attrs: IppDecodedAttributes): IppJob {
+function parseJobAttributes(
+  attrs: IppDecodedAttributes,
+  useEnumNames = false,
+): IppJob {
   const id = readFirstNumber(attrs, "job-id");
   const uri = readFirstText(attrs, "job-uri");
   const name = readFirstText(attrs, "job-name");
@@ -915,7 +1200,7 @@ function parseJobAttributes(attrs: IppDecodedAttributes): IppJob {
       : {}),
     stateReasons,
     ...(stateMessage !== undefined ? { stateMessage } : {}),
-    attributes: attrs,
+    attributes: useEnumNames ? withEnumNames(attrs) : attrs,
   };
 }
 
@@ -1020,6 +1305,10 @@ export class Printer {
 
   /**
    * Fetch printer attributes (`Get-Printer-Attributes`): the ones named, or all.
+   *
+   * Enum values in `result.attributes` are returned as numbers by default.
+   * Pass `{ enumNames: true }` (or call `withEnumNames(result.attributes)` /
+   * `enumName(attr, value)`) to obtain readable enum names instead.
    */
   attributes(
     names?: readonly string[],
@@ -1089,7 +1378,9 @@ export class Printer {
         "operations-supported",
       ),
       supplies: parseSupplies(printerAttrs),
-      attributes: printerAttrs,
+      attributes: options.enumNames
+        ? withEnumNames(printerAttrs)
+        : printerAttrs,
       ...resultOf(response),
     };
   }
@@ -1166,8 +1457,8 @@ export class Printer {
       options,
     );
 
-    return getGroups(response, DelimiterTag.JobAttributes).map(
-      parseJobAttributes,
+    return getGroups(response, DelimiterTag.JobAttributes).map((jobAttrs) =>
+      parseJobAttributes(jobAttrs, options.enumNames),
     );
   }
 
@@ -1200,7 +1491,10 @@ export class Printer {
     );
 
     const jobAttrs = getGroups(response, DelimiterTag.JobAttributes)[0] ?? {};
-    return { ...parseJobAttributes(jobAttrs), ...resultOf(response) };
+    return {
+      ...parseJobAttributes(jobAttrs, options.enumNames),
+      ...resultOf(response),
+    };
   }
 
   /**
@@ -1226,6 +1520,11 @@ export class Printer {
   /**
    * Raw IPP escape hatch for any operation (including Create-Job, Send-Document,
    * CUPS-Get-Printers, CUPS-Get-Default, etc.).
+   *
+   * Known enum attributes (such as `print-quality`, `orientation-requested`,
+   * and `finishings`) accept readable string names as well as numeric codes;
+   * unknown names throw a `RangeError` listing the known names, while unknown
+   * numbers pass through unchanged.
    *
    * A stream can only be sent once, so with one a redirect or a refused IPP
    * version is an error here rather than a retry.
@@ -1284,7 +1583,7 @@ export class Printer {
         parsed = new URL(id);
       } catch {
         throw new TypeError(
-          `Invalid job identifier "${id}": expected a positive integer job-id or an ipp:, ipps:, http:, or https: job URI`,
+          "Invalid job identifier: expected a positive integer job-id or an ipp:, ipps:, http:, or https: job URI",
         );
       }
       const scheme = parsed.protocol;
@@ -1306,10 +1605,10 @@ export class Printer {
         try {
           new URL(httpScheme + parsed.href.slice(scheme.length));
         } catch {
-          throw new TypeError(`Invalid ${scheme} job URI "${id}"`);
+          throw new TypeError(`Invalid ${scheme} job URI`);
         }
       }
-      return { "job-uri": id };
+      return { "job-uri": sanitizeJobUri(id) };
     }
     throw new TypeError("Job id must be a positive integer or absolute job URI string");
   }
@@ -1351,6 +1650,9 @@ export class Printer {
     }
     if (options.orientation !== undefined) {
       jobAttrs["orientation-requested"] = options.orientation;
+    }
+    if (options.finishings !== undefined) {
+      jobAttrs["finishings"] = options.finishings;
     }
     if (options.colorMode !== undefined) {
       jobAttrs["print-color-mode"] = options.colorMode;
@@ -1587,7 +1889,9 @@ export class Printer {
     route: Route,
     signal: IppAbortSignal | undefined,
   ): Promise<IppDecodedResponse> {
-    const normalizedGroups = this.normalizeOperationGroups(groups);
+    const normalizedGroups = resolveGroupEnumNames(
+      this.normalizeOperationGroups(groups),
+    );
     const canResend = !(document instanceof StreamDocument);
     const tried: IppVersion[] = [];
 
