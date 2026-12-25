@@ -54,6 +54,7 @@ Also exported: `printer.validate()`, `printer.job(id)`, `printer.cancel(id)`, `p
 | `headers` | `Printer`, call | Extra HTTP headers (`Content-Type` is always `application/ipp`). |
 | `signal` | `Printer`, call | `AbortSignal` to cancel a request. |
 | `timeout` | `Printer`, call | Positive ms for the call (`0` throws `RangeError`; omit for no timeout). |
+| `maxResponseBytes` | `Printer`, call | Max HTTP response body size in bytes (default `16777216`, 16 MiB). |
 | `version` | `Printer`, call | IPP version to try first (default `2.0`; falls back if refused). |
 | `language` | `Printer` | Natural language tag for printer messages (default `en-us`). |
 | `requestingUserName` | `Printer`, call | Sent as `requesting-user-name`. |
@@ -80,5 +81,5 @@ const jobs = await printer.jobs({ whichJobs: "not-completed" });
 - **Self-signed `ipps://`:** pass a custom `fetch` configured with your own TLS trust settings (URL `user:pass@` credentials are sent as `Authorization: Basic`).
 - **Not included:** printer discovery (mDNS/DNS-SD), document rendering, or an IPP server.
 - **Built with AI, verified by CI:** unit tests, RFC 8010/8011 conformance, CUPS `ippeveprinter`/`ipptool`, and decoder fuzzing run on every push.
-- Tested on: (filled in before the first release)
+- **Tested on:** Node 20, 22, and 24, Deno 2, Bun, and the CUPS `ippeveprinter` reference printer (`ipptool` conformance) in CI.
 - Security reports: [SECURITY.md](SECURITY.md). Releases: [RELEASING.md](RELEASING.md).

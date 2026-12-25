@@ -22,7 +22,7 @@ jobs:
         run: |
           npm install -g 'npm@^11.5.1'
           npm --version
-      - name: Verify tag matches package.json version
+      - name: Verify tag is a stable release matching package.json
         run: |
           node -e '
             const fs = require("node:fs");
@@ -30,6 +30,10 @@ jobs:
             const tag = process.env.GITHUB_REF_NAME;
             if (tag !== "v" + pkg.version) {
               console.error(`Tag ${tag} does not match package.json version ${pkg.version}`);
+              process.exit(1);
+            }
+            if (tag.includes("-") || !/^v\d+\.\d+\.\d+$/.test(tag)) {
+              console.error(`Refusing to publish prerelease or non-stable tag ${tag} as npm latest`);
               process.exit(1);
             }
           '

@@ -1,5 +1,11 @@
 import { resolveAttribute, type AttributeDefinition } from "./attributes.ts";
-import { isBinaryInput, toUint8Array } from "./binary.ts";
+import {
+  isBinaryInput,
+  isDate,
+  isPlainRecord,
+  isUint8Array,
+  toUint8Array,
+} from "./binary.ts";
 import { decodeResponse, getGroups } from "./decode.ts";
 import { encodeRequest } from "./encode.ts";
 import {
@@ -42,6 +48,7 @@ const DEFAULT_LANGUAGE = "en-us";
 const DEFAULT_IPP_PORT = "631";
 const MAX_REDIRECTS = 3;
 const MAX_INT32 = 0x7fffffff;
+const DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 
 const REDIRECT_STATUSES = new Set([301, 302, 307, 308]);
 // What a printer that can't do Validate-Job may answer it with. The rest (401,
@@ -162,6 +169,7 @@ export interface IppFetchHeaders {
 }
 
 export interface IppFetchBody {
+  getReader?(): IppReadableStreamReaderLike;
   cancel?(reason?: unknown): Promise<unknown>;
 }
 
@@ -211,6 +219,8 @@ export interface IppRequestOptions {
   readonly signal?: IppAbortSignal;
   /** Positive number of milliseconds for the whole call. Omit for no timeout. */
   readonly timeout?: number;
+  /** Maximum HTTP response body size in bytes (default `16_777_216`, 16 MiB). */
+  readonly maxResponseBytes?: number;
   /** IPP version for this call only. */
   readonly version?: IppVersionInput;
 }
@@ -222,6 +232,8 @@ export interface PrinterOptions {
   readonly signal?: IppAbortSignal;
   /** Positive number of milliseconds for each call. Omit for no timeout. */
   readonly timeout?: number;
+  /** Maximum HTTP response body size in bytes for each call (default `16_777_216`, 16 MiB). */
+  readonly maxResponseBytes?: number;
   /** IPP version to try first (default 2.0), before one the printer asks for. */
   readonly version?: IppVersionInput;
   /** Language for the printer's messages (default `en-us`). */
@@ -461,6 +473,9 @@ function resolvePrinterUrl(input: string | IppUrlLike): ResolvedPrinterUrl {
     if (!parsed.href.startsWith(`${scheme}//`)) {
       throw new TypeError(`Invalid ${scheme} URL: missing authority ("//")`);
     }
+    if (parsed.hostname === "") {
+      throw new TypeError(`Invalid ${scheme} URL: missing hostname`);
+    }
     explicitPort = parsed.port;
     const httpScheme = scheme === "ipps:" ? "https:" : "http:";
     httpParsed = new URL(httpScheme + parsed.href.slice(scheme.length));
@@ -539,6 +554,22 @@ function validateTimeout(timeout: number | undefined): number | undefined {
     );
   }
   return timeout;
+}
+
+function validateMaxResponseBytes(
+  limit: number | undefined,
+): number | undefined {
+  if (limit === undefined) return undefined;
+  if (
+    typeof limit !== "number" ||
+    !Number.isSafeInteger(limit) ||
+    limit <= 0
+  ) {
+    throw new RangeError(
+      `Invalid maxResponseBytes ${String(limit)}: expected a positive integer`,
+    );
+  }
+  return limit;
 }
 
 function sanitizeJobUri(raw: string): string {
@@ -720,11 +751,106 @@ function isReadableStreamLike(value: unknown): value is IppReadableStreamLike {
   );
 }
 
+function cancelQuietly(
+  target: { cancel?(reason?: unknown): Promise<unknown> } | null | undefined,
+  reason?: unknown,
+): void {
+  try {
+    void target?.cancel?.(reason)?.catch?.(() => {});
+  } catch {
+    // Ignore synchronous cancel failures so the primary error is never masked.
+  }
+}
+
+/** Read an HTTP response body up to `maxBytes`, canceling on limit or abort. */
+async function readResponseBytes(
+  res: IppFetchResponse,
+  maxBytes: number,
+  signal: IppAbortSignal | undefined,
+  httpError: (message: string) => IppHttpError,
+): Promise<Uint8Array> {
+  if (signal?.aborted) {
+    const reason = normalizeAbortReason(signal.reason);
+    cancelQuietly(res.body, reason);
+    throw reason;
+  }
+
+  const encoding = res.headers.get("content-encoding")?.trim().toLowerCase();
+  const contentLength = res.headers.get("content-length")?.trim();
+  if (
+    (!encoding || encoding === "identity") &&
+    contentLength !== undefined &&
+    /^\d+$/.test(contentLength) &&
+    Number(contentLength) > maxBytes
+  ) {
+    const limitErr = httpError(
+      `IPP response exceeded maximum size of ${maxBytes} bytes`,
+    );
+    cancelQuietly(res.body, limitErr);
+    throw limitErr;
+  }
+
+  if (res.body != null && typeof res.body.getReader === "function") {
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    let canceled = false;
+    try {
+      while (true) {
+        const { done, value } = await raceWithSignal(reader.read(), signal);
+        if (done) break;
+        if (value === undefined) continue;
+        const chunk = toUint8Array(value, "HTTP response chunk");
+        if (chunk.byteLength === 0) continue;
+        total += chunk.byteLength;
+        if (total > maxBytes) {
+          const limitErr = httpError(
+            `IPP response exceeded maximum size of ${maxBytes} bytes`,
+          );
+          canceled = true;
+          cancelQuietly(reader, limitErr);
+          throw limitErr;
+        }
+        chunks.push(chunk);
+      }
+    } catch (err) {
+      if (!canceled) {
+        cancelQuietly(reader, err);
+      }
+      throw err;
+    }
+
+    if (chunks.length === 0) return new Uint8Array(0);
+    if (chunks.length === 1) return chunks[0]!;
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      out.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return out;
+  }
+
+  let buf: ArrayBuffer;
+  try {
+    buf = await raceWithSignal(res.arrayBuffer(), signal);
+  } catch (err) {
+    cancelQuietly(res.body, err);
+    throw err;
+  }
+  const bytes = toUint8Array(buf, "HTTP response body");
+  if (bytes.byteLength > maxBytes) {
+    throw httpError(`IPP response exceeded maximum size of ${maxBytes} bytes`);
+  }
+  return bytes;
+}
+
 /** A document that can only be sent once, read as fast as `fetch` takes it. */
 class StreamDocument {
   private readonly reader: IppReadableStreamReaderLike;
   private readonly peeked: Uint8Array[] = [];
-  /** The source has been read to its end. */
+  private sourceDone = false;
+  /** The full request body (header and document) was drained to its end. */
   isRead = false;
   private sourceError: { readonly reason: unknown } | undefined;
 
@@ -734,11 +860,12 @@ class StreamDocument {
 
   /** The next non-empty chunk, or `undefined` at the end. */
   private async read(): Promise<Uint8Array | undefined> {
+    if (this.sourceDone) return undefined;
     try {
       while (true) {
         const { done, value } = await this.reader.read();
         if (done) {
-          this.isRead = true;
+          this.sourceDone = true;
           return undefined;
         }
         if (value === undefined) continue;
@@ -761,28 +888,36 @@ class StreamDocument {
       const chunk = await raceWithSignal(this.read(), signal);
       if (chunk === undefined) break;
       this.peeked.push(chunk);
-      start.push(...chunk.subarray(0, length));
+      start.push(...chunk.subarray(0, length - start.length));
     }
     return Uint8Array.from(start);
   }
 
   /** `head`, then the document. */
   body(head: Uint8Array): ReadableStream {
-    const ready = [head, ...this.peeked];
-    return new ReadableStream({
-      pull: async (controller) => {
-        const chunk = ready.shift() ?? (await this.read());
-        if (chunk === undefined) controller.close();
-        else controller.enqueue(chunk);
+    const ready = [head, ...this.peeked.splice(0)];
+    return new ReadableStream(
+      {
+        pull: async (controller) => {
+          const chunk = ready.shift() ?? (await this.read());
+          if (chunk === undefined) {
+            this.isRead = true;
+            controller.close();
+          } else {
+            controller.enqueue(chunk);
+          }
+        },
+        cancel: (reason) => {
+          ready.length = 0;
+          this.cancel(reason);
+        },
       },
-      cancel: (reason) => {
-        this.cancel(reason);
-      },
-    });
+      { highWaterMark: 0 },
+    );
   }
 
   cancel(reason: unknown): void {
-    this.reader.cancel?.(reason).catch(() => {});
+    cancelQuietly(this.reader, reason);
   }
 
   /** Let go of the source, and say why the call failed: its own error if it had one. */
@@ -825,12 +960,6 @@ function detectDocumentFormat(bytes: Uint8Array): string {
   return "application/octet-stream";
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== "object" || value === null) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
 function isDecodedTaggedValue(
   value: unknown,
 ): value is IppDecodedTaggedValue {
@@ -849,7 +978,7 @@ function isUnknownInputValue(value: unknown): value is IppUnknownValue {
   return (
     keys.length === 2 &&
     typeof value["tag"] === "number" &&
-    value["raw"] instanceof Uint8Array
+    isUint8Array(value["raw"])
   );
 }
 
@@ -913,8 +1042,8 @@ function resolveSingleEnumInput(
   if (
     typeof val !== "object" ||
     val === null ||
-    val instanceof Date ||
-    val instanceof Uint8Array ||
+    isDate(val) ||
+    isUint8Array(val) ||
     isOutOfBand(val) ||
     isUnknownInputValue(val)
   ) {
@@ -1212,6 +1341,10 @@ function isSameVersion(a: IppVersion, b: IppVersion | undefined): boolean {
   return a.major === b?.major && a.minor === b.minor;
 }
 
+function versionKey(version: IppVersion): string {
+  return `${version.major}.${version.minor}`;
+}
+
 /**
  * The version to try after those in `tried` were refused: the one the printer
  * offered (RFC 8011 §4.1.8), else 1.1, and never the same one twice. Nothing is
@@ -1244,6 +1377,7 @@ interface Route {
   version: IppVersion;
   /** The caller chose the version for this call, so it isn't remembered. */
   readonly isOneOff: boolean;
+  readonly maxResponseBytes: number;
 }
 
 function hasOwnDefined(
@@ -1277,11 +1411,12 @@ export class Printer {
   private readonly fetchImpl: IppFetch | undefined;
   private readonly defaultSignal: IppAbortSignal | undefined;
   private readonly defaultTimeout: number | undefined;
+  private readonly defaultMaxResponseBytes: number;
   private readonly language: string;
   private readonly requestingUserName: string | undefined;
   private currentVersion: IppVersion;
-  /** A version this printer has answered, so an HTTP 400 isn't about the version. */
-  private acceptedVersion: IppVersion | undefined;
+  /** Versions this printer has answered, so an HTTP 400 at one isn't about the version. */
+  private readonly acceptedVersions = new Set<string>();
   private nextRequestId = 1;
 
   constructor(url: string | IppUrlLike, options: PrinterOptions = {}) {
@@ -1293,6 +1428,9 @@ export class Printer {
     this.fetchImpl = options.fetch;
     this.defaultSignal = options.signal;
     this.defaultTimeout = validateTimeout(options.timeout);
+    this.defaultMaxResponseBytes =
+      validateMaxResponseBytes(options.maxResponseBytes) ??
+      DEFAULT_MAX_RESPONSE_BYTES;
     this.currentVersion = parseVersion(options.version);
     this.language = options.language ?? DEFAULT_LANGUAGE;
     this.requestingUserName = options.requestingUserName;
@@ -1601,6 +1739,9 @@ export class Printer {
         if (!parsed.href.startsWith(`${scheme}//`)) {
           throw new TypeError(`Invalid ${scheme} job URI: missing authority ("//")`);
         }
+        if (parsed.hostname === "") {
+          throw new TypeError(`Invalid ${scheme} job URI: missing hostname`);
+        }
         const httpScheme = scheme === "ipps:" ? "https:" : "http:";
         try {
           new URL(httpScheme + parsed.href.slice(scheme.length));
@@ -1758,6 +1899,7 @@ export class Printer {
       options.timeout !== undefined
         ? validateTimeout(options.timeout)
         : this.defaultTimeout;
+    validateMaxResponseBytes(options.maxResponseBytes);
 
     const signals: IppAbortSignal[] = [];
     if (this.defaultSignal !== undefined) signals.push(this.defaultSignal);
@@ -1858,6 +2000,9 @@ export class Printer {
           ? parseVersion(options.version)
           : this.currentVersion,
       isOneOff: options.version !== undefined,
+      maxResponseBytes:
+        validateMaxResponseBytes(options.maxResponseBytes) ??
+        this.defaultMaxResponseBytes,
     };
   }
 
@@ -1894,6 +2039,10 @@ export class Printer {
     );
     const canResend = !(document instanceof StreamDocument);
     const tried: IppVersion[] = [];
+    // If an HTTP 400 triggers a speculative downgrade and the retry also fails
+    // with HTTP 400, restore the original version so checkJob() does not hand
+    // Print-Job an unconfirmed downgrade.
+    let speculativeFrom: IppVersion | undefined;
 
     while (true) {
       const version = route.version;
@@ -1915,16 +2064,27 @@ export class Printer {
           err instanceof IppHttpError &&
           err.status === 400 &&
           canResend &&
-          !isSameVersion(version, this.acceptedVersion)
+          !this.acceptedVersions.has(versionKey(version))
             ? nextVersion(tried)
             : undefined;
-        if (next === undefined) throw err;
+        if (next === undefined) {
+          if (
+            speculativeFrom !== undefined &&
+            err instanceof IppHttpError &&
+            err.status === 400
+          ) {
+            route.version = speculativeFrom;
+          }
+          throw err;
+        }
+        speculativeFrom ??= version;
         route.version = next;
         continue;
       }
 
+      speculativeFrom = undefined;
       if (response.statusCode !== StatusCode.ServerErrorVersionNotSupported) {
-        this.acceptedVersion = version;
+        this.acceptedVersions.add(versionKey(version));
         if (!route.isOneOff) this.currentVersion = version;
         if (!isSuccessStatus(response.statusCode)) throw new IppError(response);
         return response;
@@ -1973,13 +2133,29 @@ export class Printer {
         redirect: "manual",
         ...(signal !== undefined ? { signal } : {}),
       };
-      const res = await raceWithSignal(fetchFn(url, init), signal);
+      const fetchPromise = fetchFn(url, init);
+      if (signal !== undefined) {
+        fetchPromise.then(
+          (lateRes) => {
+            if (signal.aborted) {
+              cancelQuietly(lateRes.body, normalizeAbortReason(signal.reason));
+            }
+          },
+          () => {},
+        );
+      }
+      const res = await raceWithSignal(fetchPromise, signal);
       const httpError = (message?: string): IppHttpError =>
         new IppHttpError(res.status, res.statusText ?? "", url, message);
 
       if (res.type !== "opaqueredirect" && res.status >= 200 && res.status < 300) {
-        const buf = await raceWithSignal(res.arrayBuffer(), signal);
-        const decoded = decodeResponse(buf);
+        const bytes = await readResponseBytes(
+          res,
+          route.maxResponseBytes,
+          signal,
+          httpError,
+        );
+        const decoded = decodeResponse(bytes);
         // An error status stands without a matching request-id: a printer can
         // refuse a request before it has read one.
         if (
@@ -1995,7 +2171,7 @@ export class Printer {
       }
 
       const location = res.headers.get("location");
-      await res.body?.cancel?.().catch(() => {});
+      cancelQuietly(res.body);
 
       if (res.type === "opaqueredirect" || res.status === 0) {
         throw httpError(

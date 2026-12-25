@@ -139,7 +139,7 @@ export function isUtf8Charset(charset: string): boolean {
 }
 
 export function isDelimiterTag(tag: number): boolean {
-  return tag >= 0x01 && tag <= 0x0f;
+  return Number.isInteger(tag) && tag >= 0x01 && tag <= 0x0f;
 }
 
 export function isOutOfBandTag(tag: number): tag is OutOfBandTag {

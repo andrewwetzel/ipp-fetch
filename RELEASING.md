@@ -18,4 +18,4 @@ Releases are published from `.github/workflows/release.yml` using npm trusted pu
 
 1. Bump `version` in `package.json` and add a section to `CHANGELOG.md`.
 2. Tag the release commit on `main` (`git tag vX.Y.Z && git push origin vX.Y.Z`).
-3. `.github/workflows/release.yml` runs on Node 24 with npm >= 11.5.1, verifies the tag matches `package.json`, runs typecheck, tests, and build, and publishes with `npm publish --provenance --access public`.
+3. `.github/workflows/release.yml` runs on Node 24 with npm >= 11.5.1, verifies the tag matches `package.json` and is a stable `vX.Y.Z` release (prerelease tags containing a hyphen, such as `v0.2.0-rc.1`, are refused so they cannot be published to `latest`), runs typecheck, tests, and build, and publishes with `npm publish --provenance --access public`.

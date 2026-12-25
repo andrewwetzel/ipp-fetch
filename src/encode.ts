@@ -1,5 +1,5 @@
 import { resolveAttribute, type AttributeDefinition } from "./attributes.ts";
-import { toUint8Array } from "./binary.ts";
+import { isDate, isPlainRecord, isUint8Array, toUint8Array } from "./binary.ts";
 import {
   DelimiterTag,
   ValueTag,
@@ -111,12 +111,6 @@ class ByteWriter {
   }
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== "object" || value === null) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
 function isStructuralCollectionTag(tag: number): boolean {
   return (
     tag === ValueTag.BegCollection ||
@@ -131,7 +125,7 @@ function isUnknownValue(value: unknown): value is IppUnknownValue {
   return (
     keys.length === 2 &&
     typeof value["tag"] === "number" &&
-    value["raw"] instanceof Uint8Array
+    isUint8Array(value["raw"])
   );
 }
 
@@ -203,8 +197,8 @@ function inferTagFromJsValue(value: unknown, attrName: string): number {
   if (typeof value === "boolean") return ValueTag.Boolean;
   if (typeof value === "number") return ValueTag.Integer;
   if (typeof value === "string") return ValueTag.TextWithoutLanguage;
-  if (value instanceof Date) return ValueTag.DateTime;
-  if (value instanceof Uint8Array) return ValueTag.OctetString;
+  if (isDate(value)) return ValueTag.DateTime;
+  if (isUint8Array(value)) return ValueTag.OctetString;
   if (isIppResolution(value)) return ValueTag.Resolution;
   if (isIppRange(value)) return ValueTag.RangeOfInteger;
   if (isIppTextWithLanguage(value)) return ValueTag.TextWithLanguage;
@@ -270,7 +264,7 @@ function writeTaggedRecord(
   }
 
   if (isOutOfBandTag(tag)) {
-    if (value instanceof Uint8Array && value.byteLength !== 0) {
+    if (isUint8Array(value) && value.byteLength !== 0) {
       throw new TypeError(
         `Attribute "${attrName}": out-of-band tag 0x${tag.toString(16)} requires an empty payload`,
       );
@@ -336,7 +330,7 @@ function writeTaggedRecord(
   }
 
   if (tag === ValueTag.OctetString) {
-    if (!(value instanceof Uint8Array)) {
+    if (!isUint8Array(value)) {
       throw new TypeError(
         `Attribute "${attrName}": expected Uint8Array for octetString`,
       );
@@ -350,7 +344,7 @@ function writeTaggedRecord(
   }
 
   if (tag === ValueTag.DateTime) {
-    if (!(value instanceof Date) || !Number.isFinite(value.getTime())) {
+    if (!isDate(value) || !Number.isFinite(value.getTime())) {
       throw new TypeError(`Attribute "${attrName}": expected valid Date`);
     }
     const year = value.getUTCFullYear();
@@ -450,7 +444,7 @@ function writeTaggedRecord(
   }
 
   // Unknown/custom value tag: require Uint8Array raw payload.
-  if (value instanceof Uint8Array) {
+  if (isUint8Array(value)) {
     assertLength16(value.byteLength, attrName, "value");
     writer.writeUint8(tag);
     writeAttributeName(writer, wireName);

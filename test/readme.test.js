@@ -90,4 +90,12 @@ describe("README examples", () => {
       assert.equal(j.stateName, "pending");
     });
   });
+
+  it("README has no unfilled placeholder text", () => {
+    assert.doesNotMatch(
+      README,
+      /\(filled in/i,
+      "README.md must not contain an unfilled '(filled in' placeholder",
+    );
+  });
 });

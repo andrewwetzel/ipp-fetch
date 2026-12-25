@@ -128,4 +128,141 @@ describe("the package", () => {
       );
     },
   );
+
+  it("exposes top-level main and types pointing at files npm pack includes", () => {
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(root, "package.json"), "utf8"),
+    );
+    assert.equal(typeof manifest.main, "string", "package.json must set main");
+    assert.equal(
+      typeof manifest.types,
+      "string",
+      "package.json must set types",
+    );
+
+    const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
+    const packResult = spawnSync(
+      npmCmd,
+      [
+        "pack",
+        "--dry-run",
+        "--ignore-scripts",
+        "--json",
+        "--offline",
+        "--no-update-notifier",
+      ],
+      {
+        cwd: root,
+        encoding: "utf8",
+        env: { ...process.env, npm_config_update_notifier: "false" },
+      },
+    );
+    assert.equal(
+      packResult.status,
+      0,
+      `npm pack --dry-run failed: ${packResult.stderr}`,
+    );
+    const [pack] = JSON.parse(packResult.stdout);
+    const packedFiles = new Set(pack.files.map((f) => f.path));
+
+    const mainPath = path.posix.normalize(manifest.main);
+    const typesPath = path.posix.normalize(manifest.types);
+    assert.ok(
+      packedFiles.has(mainPath),
+      `package.json main (${manifest.main}) must be included by npm pack`,
+    );
+    assert.ok(
+      packedFiles.has(typesPath),
+      `package.json types (${manifest.types}) must be included by npm pack`,
+    );
+    assert.ok(fs.existsSync(path.join(root, mainPath)));
+    assert.ok(fs.existsSync(path.join(root, typesPath)));
+
+    if (compiler !== undefined) {
+      const scratch = path.join(root, "tmp");
+      fs.mkdirSync(scratch, { recursive: true });
+      const dir = fs.mkdtempSync(path.join(scratch, "node10-"));
+      try {
+        fs.mkdirSync(path.join(dir, "node_modules"), { recursive: true });
+        fs.symlinkSync(root, path.join(dir, "node_modules", "ipp-fetch"));
+        fs.writeFileSync(
+          path.join(dir, "consumer.ts"),
+          'import { Printer } from "ipp-fetch";\nexport const p = new Printer("ipp://printer.local/ipp/print");\n',
+        );
+        fs.writeFileSync(
+          path.join(dir, "tsconfig.json"),
+          JSON.stringify({
+            compilerOptions: {
+              lib: ["es2022"],
+              module: "commonjs",
+              moduleResolution: "node",
+              noEmit: true,
+              strict: true,
+              target: "ES2022",
+              types: [],
+            },
+            files: ["consumer.ts"],
+          }),
+        );
+        const res = spawnSync(
+          process.execPath,
+          [compiler, "-p", dir, "--pretty", "false"],
+          { encoding: "utf8" },
+        );
+        assert.equal(
+          res.stdout.trim(),
+          "",
+          `moduleResolution: "node" failed to resolve ipp-fetch: ${res.stdout.trim()}`,
+        );
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("release workflow refuses prerelease tags and RELEASING.md documents it", () => {
+    const workflow = fs.readFileSync(
+      path.join(root, ".github", "workflows", "release.yml"),
+      "utf8",
+    );
+    const match = /node -e '\n([\s\S]*?)\n\s*'/.exec(workflow);
+    assert.ok(match, "expected inline node tag verification in release.yml");
+    const script = match[1];
+
+    const scratch = path.join(root, "tmp");
+    fs.mkdirSync(scratch, { recursive: true });
+    const dir = fs.mkdtempSync(path.join(scratch, "release-tag-"));
+    try {
+      const runCheck = (version, tag) => {
+        fs.writeFileSync(
+          path.join(dir, "package.json"),
+          JSON.stringify({ name: "ipp-fetch", version }) + "\n",
+        );
+        return spawnSync(process.execPath, ["-e", script], {
+          cwd: dir,
+          env: { ...process.env, GITHUB_REF_NAME: tag },
+          encoding: "utf8",
+        });
+      };
+
+      assert.equal(runCheck("0.1.0", "v0.1.0").status, 0);
+      assert.notEqual(
+        runCheck("0.2.0-rc.1", "v0.2.0-rc.1").status,
+        0,
+        "release workflow must refuse prerelease tags containing a hyphen",
+      );
+      assert.notEqual(runCheck("0.1.0", "v0.2.0").status, 0);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+
+    const releasing = fs.readFileSync(path.join(root, "RELEASING.md"), "utf8");
+    assert.match(releasing, /prerelease.*refused|refused.*prerelease/i);
+  });
+
+  it("CHANGELOG.md documents maxResponseBytes and its 16 MiB default", () => {
+    const changelog = fs.readFileSync(path.join(root, "CHANGELOG.md"), "utf8");
+    assert.match(changelog, /\bmaxResponseBytes\b/);
+    assert.match(changelog, /\b16\s*MiB\b/i);
+  });
 });

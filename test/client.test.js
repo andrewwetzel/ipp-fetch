@@ -2393,4 +2393,423 @@ describe("Printer URL mapping, auth, headers, and transport", () => {
       globalThis.clearTimeout = origClearTimeout;
     }
   });
+
+  it("rejects empty-hostname ipp:/// and ipps:/// URLs in Printer and jobTarget", async () => {
+    assert.throws(() => new Printer("ipp:///ipp/print"), TypeError);
+    assert.throws(() => new Printer("ipps:///ipp/print"), TypeError);
+    assert.throws(() => new Printer("ipp:///"), TypeError);
+    assert.throws(() => new Printer("ipps:///"), TypeError);
+
+    let fetchCalls = 0;
+    const printer = new Printer("ipp://printer.local/ipp/print", {
+      fetch: async () => {
+        fetchCalls += 1;
+        throw new Error("should not reach fetch");
+      },
+    });
+    for (const badJobUri of ["ipp:///jobs/1", "ipps:///jobs/1"]) {
+      await assert.rejects(() => printer.job(badJobUri), TypeError);
+      await assert.rejects(() => printer.cancel(badJobUri), TypeError);
+    }
+    assert.equal(fetchCalls, 0);
+  });
+
+  it("one-off version call does not overwrite previously accepted version on HTTP 400", async () => {
+    const requests = [];
+    const printer = new Printer("ipp://printer.local/ipp/print", {
+      fetch: async (_url, init) => {
+        const decoded = decodeRequest(init.body);
+        requests.push({
+          operation: decoded.operation,
+          version: `${decoded.version.major}.${decoded.version.minor}`,
+        });
+        if (decoded.operation === Operation.PrintJob) {
+          return new Response("bad request", { status: 400 });
+        }
+        return new Response(
+          encodeResponse({
+            version: decoded.version,
+            requestId: decoded.requestId,
+            statusCode: StatusCode.SuccessfulOk,
+            groups: [
+              okOpGroup(),
+              {
+                tag: DelimiterTag.PrinterAttributes,
+                attributes: { "printer-state": PrinterState.Idle },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/ipp" } },
+        );
+      },
+    });
+
+    await printer.attributes();
+    await printer.attributes({ version: "1.1" });
+    await assert.rejects(
+      () => printer.print(PDF_BYTES),
+      (err) => err instanceof IppHttpError && err.status === 400,
+    );
+
+    assert.deepEqual(requests, [
+      { operation: Operation.GetPrinterAttributes, version: "2.0" },
+      { operation: Operation.GetPrinterAttributes, version: "1.1" },
+      { operation: Operation.PrintJob, version: "2.0" },
+    ]);
+    assert.deepEqual(printer.version, { major: 2, minor: 0 });
+  });
+
+  it("caps response body size with maxResponseBytes and cancels the body on limit or abort", async () => {
+    // 1. Invalid maxResponseBytes values throw RangeError before calling fetch.
+    for (const bad of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      assert.throws(
+        () =>
+          new Printer("ipp://printer.local/ipp/print", {
+            maxResponseBytes: bad,
+          }),
+        RangeError,
+      );
+    }
+    let fetchCalls = 0;
+    const validatingPrinter = new Printer("ipp://printer.local/ipp/print", {
+      fetch: async () => {
+        fetchCalls += 1;
+        throw new Error("should not reach fetch");
+      },
+    });
+    await assert.rejects(
+      () => validatingPrinter.attributes({ maxResponseBytes: 0 }),
+      RangeError,
+    );
+    assert.equal(fetchCalls, 0);
+
+    // 2. Oversized streaming response stops early, cancels res.body, and throws IppHttpError.
+    let pulled = 0;
+    let canceled = false;
+    const hugePrinter = new Printer("ipp://printer.local/ipp/print", {
+      maxResponseBytes: 1024,
+      fetch: async () => {
+        const body = new ReadableStream(
+          {
+            pull(controller) {
+              if (pulled >= 200) {
+                controller.close();
+                return;
+              }
+              pulled += 1;
+              controller.enqueue(new Uint8Array(1024).fill(0x41));
+            },
+            cancel() {
+              canceled = true;
+            },
+          },
+          { highWaterMark: 0 },
+        );
+        return new Response(body, {
+          status: 200,
+          headers: { "Content-Type": "application/ipp" },
+        });
+      },
+    });
+    await assert.rejects(
+      () => hugePrinter.attributes(),
+      (err) =>
+        err instanceof IppHttpError &&
+        err.status === 200 &&
+        /maximum size/i.test(err.message),
+    );
+    assert.equal(canceled, true);
+    assert.ok(pulled <= 3, `expected early cancel, pulled ${pulled} chunks`);
+
+    // 3. Exact-size boundary: succeeds at exact length, rejects at length - 1.
+    let wireLength = 0;
+    const exactPrinter = new Printer("ipp://printer.local/ipp/print", {
+      fetch: async (_url, init) => {
+        const decoded = decodeRequest(init.body);
+        const wire = encodeResponse({
+          requestId: decoded.requestId,
+          statusCode: StatusCode.SuccessfulOk,
+          groups: [
+            okOpGroup(),
+            {
+              tag: DelimiterTag.PrinterAttributes,
+              attributes: { "printer-state": PrinterState.Idle },
+            },
+          ],
+        });
+        wireLength = wire.byteLength;
+        return new Response(wire, {
+          status: 200,
+          headers: { "Content-Type": "application/ipp" },
+        });
+      },
+    });
+    await exactPrinter.attributes();
+    const okAtExact = await exactPrinter.attributes({
+      maxResponseBytes: wireLength,
+    });
+    assert.equal(okAtExact.state, PrinterState.Idle);
+    await assert.rejects(
+      () => exactPrinter.attributes({ maxResponseBytes: wireLength - 1 }),
+      (err) =>
+        err instanceof IppHttpError &&
+        err.status === 200 &&
+        /maximum size/i.test(err.message),
+    );
+
+    // 4. Aborting a response body read on a custom fetch that ignores init.signal cancels res.body.
+    let bodyCanceled = false;
+    let bodyCancelReason;
+    const controller = new AbortController();
+    const abortReason = new Error("stop reading body");
+    const stallingPrinter = new Printer("ipp://printer.local/ipp/print", {
+      fetch: async () => {
+        const body = new ReadableStream({
+          pull() {
+            setTimeout(() => controller.abort(abortReason), 10);
+            return new Promise(() => {});
+          },
+          cancel(reason) {
+            bodyCanceled = true;
+            bodyCancelReason = reason;
+          },
+        });
+        return new Response(body, {
+          status: 200,
+          headers: { "Content-Type": "application/ipp" },
+        });
+      },
+    });
+    await assert.rejects(
+      () => stallingPrinter.attributes({ signal: controller.signal }),
+      (err) => err === abortReason,
+    );
+    assert.equal(bodyCanceled, true);
+    assert.equal(bodyCancelReason, abortReason);
+
+    // 5. Oversized Content-Length cancels res.body without pulling any chunks.
+    let clPulled = 0;
+    let clCanceled = false;
+    const clPrinter = new Printer("ipp://printer.local/ipp/print", {
+      maxResponseBytes: 64,
+      fetch: async () => {
+        const body = new ReadableStream(
+          {
+            pull(c) {
+              clPulled += 1;
+              c.enqueue(new Uint8Array(128));
+            },
+            cancel() {
+              clCanceled = true;
+            },
+          },
+          { highWaterMark: 0 },
+        );
+        return new Response(body, {
+          status: 200,
+          headers: {
+            "Content-Type": "application/ipp",
+            "Content-Length": "128",
+          },
+        });
+      },
+    });
+    await assert.rejects(
+      () => clPrinter.attributes(),
+      (err) =>
+        err instanceof IppHttpError &&
+        err.status === 200 &&
+        /maximum size/i.test(err.message),
+    );
+    assert.equal(clPulled, 0);
+    assert.equal(clCanceled, true);
+
+    // 6. Fallback response without body.getReader still enforces maxResponseBytes.
+    const arrayBufferOnlyPrinter = new Printer("ipp://printer.local/ipp/print", {
+      maxResponseBytes: 16,
+      fetch: async () => ({
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        headers: { get: () => null },
+        arrayBuffer: async () => new Uint8Array(32).buffer,
+      }),
+    });
+    await assert.rejects(
+      () => arrayBufferOnlyPrinter.attributes(),
+      (err) =>
+        err instanceof IppHttpError &&
+        err.status === 200 &&
+        /maximum size/i.test(err.message),
+    );
+
+    // 7. Late-resolving custom fetch after abort cancels its res.body.
+    let lateCanceled = false;
+    let resolveLateFetch;
+    const lateController = new AbortController();
+    const lateAbortReason = new Error("aborted before response");
+    const latePrinter = new Printer("ipp://printer.local/ipp/print", {
+      fetch: () =>
+        new Promise((resolve) => {
+          resolveLateFetch = resolve;
+          setTimeout(() => lateController.abort(lateAbortReason), 10);
+        }),
+    });
+    await assert.rejects(
+      () => latePrinter.attributes({ signal: lateController.signal }),
+      (err) => err === lateAbortReason,
+    );
+    resolveLateFetch({
+      ok: true,
+      status: 200,
+      headers: { get: () => null },
+      body: {
+        async cancel() {
+          lateCanceled = true;
+        },
+      },
+      arrayBuffer: async () => new ArrayBuffer(0),
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(lateCanceled, true);
+  });
+
+  it("rejects promptly on size limit, Content-Length, timeout, abort, and HTTP error when body.cancel() stalls", async () => {
+    const stallingBody = (onPull) => {
+      let cancelCalled = false;
+      const body = new ReadableStream(
+        {
+          pull(controller) {
+            return onPull(controller);
+          },
+          cancel() {
+            cancelCalled = true;
+            return new Promise(() => {});
+          },
+        },
+        { highWaterMark: 0 },
+      );
+      return { body, wasCanceled: () => cancelCalled };
+    };
+
+    // 1. Streamed over-limit response with stalling cancel() rejects promptly.
+    const streamed = stallingBody((c) => c.enqueue(new Uint8Array(1024)));
+    const streamedPrinter = new Printer("ipp://printer.local/ipp/print", {
+      maxResponseBytes: 512,
+      fetch: async () =>
+        new Response(streamed.body, {
+          status: 200,
+          headers: { "Content-Type": "application/ipp" },
+        }),
+    });
+    await assert.rejects(
+      () => streamedPrinter.attributes(),
+      (err) =>
+        err instanceof IppHttpError &&
+        err.status === 200 &&
+        /maximum size/i.test(err.message),
+    );
+    assert.equal(streamed.wasCanceled(), true);
+
+    // 2. Content-Length over-limit response with stalling cancel() (e.g. unconsumed r.clone()) rejects promptly.
+    const cloned = stallingBody((c) => c.enqueue(new Uint8Array(1024)));
+    const clPrinter = new Printer("ipp://printer.local/ipp/print", {
+      maxResponseBytes: 512,
+      fetch: async () =>
+        new Response(cloned.body, {
+          status: 200,
+          headers: {
+            "Content-Type": "application/ipp",
+            "Content-Length": "1024",
+          },
+        }),
+    });
+    await assert.rejects(
+      () => clPrinter.attributes(),
+      (err) =>
+        err instanceof IppHttpError &&
+        err.status === 200 &&
+        /maximum size/i.test(err.message),
+    );
+    assert.equal(cloned.wasCanceled(), true);
+
+    // 3. Timeout with custom fetch ignoring init.signal and stalling cancel() rejects promptly.
+    const timed = stallingBody(() => new Promise(() => {}));
+    const timedPrinter = new Printer("ipp://printer.local/ipp/print", {
+      fetch: async () =>
+        new Response(timed.body, {
+          status: 200,
+          headers: { "Content-Type": "application/ipp" },
+        }),
+    });
+    await assert.rejects(
+      () => timedPrinter.attributes({ timeout: 25 }),
+      (err) => err instanceof Error && err.name === "TimeoutError",
+    );
+    assert.equal(timed.wasCanceled(), true);
+
+    // 4. Signal abort with stalling cancel() rejects promptly.
+    const aborted = stallingBody(() => new Promise(() => {}));
+    const abortController = new AbortController();
+    const abortReason = new Error("abort with stalled cancel");
+    const abortPrinter = new Printer("ipp://printer.local/ipp/print", {
+      fetch: async () => {
+        setTimeout(() => abortController.abort(abortReason), 10);
+        return new Response(aborted.body, {
+          status: 200,
+          headers: { "Content-Type": "application/ipp" },
+        });
+      },
+    });
+    await assert.rejects(
+      () => abortPrinter.attributes({ signal: abortController.signal }),
+      (err) => err === abortReason,
+    );
+    assert.equal(aborted.wasCanceled(), true);
+
+    // 5. Non-2xx response with stalling cancel() rejects promptly.
+    const non2xx = stallingBody(() => new Promise(() => {}));
+    const non2xxPrinter = new Printer("ipp://printer.local/ipp/print", {
+      fetch: async () =>
+        new Response(non2xx.body, {
+          status: 503,
+          statusText: "Service Unavailable",
+        }),
+    });
+    await assert.rejects(
+      () => non2xxPrinter.attributes(),
+      (err) => err instanceof IppHttpError && err.status === 503,
+    );
+    assert.equal(non2xx.wasCanceled(), true);
+
+    // 6. Custom fetch calling r.clone() without draining the clone rejects promptly on over-limit response.
+    const clonedStream = new ReadableStream(
+      {
+        pull(controller) {
+          controller.enqueue(new Uint8Array(1024));
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    let unusedClone;
+    const clonePrinter = new Printer("ipp://printer.local/ipp/print", {
+      maxResponseBytes: 512,
+      fetch: async () => {
+        const res = new Response(clonedStream, {
+          status: 200,
+          headers: { "Content-Type": "application/ipp" },
+        });
+        unusedClone = res.clone();
+        return res;
+      },
+    });
+    await assert.rejects(
+      () => clonePrinter.attributes(),
+      (err) =>
+        err instanceof IppHttpError &&
+        err.status === 200 &&
+        /maximum size/i.test(err.message),
+    );
+    void unusedClone?.body?.cancel?.().catch(() => {});
+  });
 });

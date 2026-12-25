@@ -238,6 +238,159 @@ describe("sending a document", () => {
     });
   });
 
+  it("restores IPP version when Validate-Job returns HTTP 400 on both 2.0 and 1.1", async () => {
+    // 2.0-only printer where Validate-Job returns HTTP 400 on both 2.0 and 1.1:
+    // Print-Job must stream at 2.0 rather than staying downgraded to 1.1.
+    await withMockPrinter({ supportedVersions: ["2.0"] }, async (mock) => {
+      mock.nextResponse({ httpStatus: 400 });
+      mock.nextResponse({ httpStatus: 400 });
+      const printer = new Printer(mock.ippUrl);
+      const job = await printer.print(trackedStream([PDF_BYTES]).stream);
+      assert.deepEqual(mock.getJob(job.id).data, PDF_BYTES);
+      assert.deepEqual(printer.version, { major: 2, minor: 0 });
+      assert.deepEqual(
+        mock.requests.map((r) => [
+          r.decoded.operation,
+          `${r.decoded.version.major}.${r.decoded.version.minor}`,
+        ]),
+        [
+          [Operation.ValidateJob, "2.0"],
+          [Operation.ValidateJob, "1.1"],
+          [Operation.PrintJob, "2.0"],
+        ],
+      );
+    });
+
+    // 1.1+2.0 printer where Validate-Job returns HTTP 400 on both versions must
+    // not permanently downgrade printer.version to 1.1.
+    await withMockPrinter(async (mock) => {
+      mock.nextResponse({ httpStatus: 400 });
+      mock.nextResponse({ httpStatus: 400 });
+      const printer = new Printer(mock.ippUrl);
+      const job = await printer.print(trackedStream([PDF_BYTES]).stream);
+      assert.deepEqual(mock.getJob(job.id).data, PDF_BYTES);
+      assert.deepEqual(printer.version, { major: 2, minor: 0 });
+      assert.deepEqual(mock.requests[2].decoded.version, {
+        major: 2,
+        minor: 0,
+      });
+    });
+
+    // When 1.1 actually speaks IPP (e.g. OperationNotSupported), keep 1.1.
+    await withMockPrinter({ supportedVersions: ["1.1"] }, async (mock) => {
+      mock.nextResponse({ httpStatus: 400 });
+      mock.nextResponse({
+        ippStatus: StatusCode.ServerErrorOperationNotSupported,
+      });
+      const printer = new Printer(mock.ippUrl);
+      const job = await printer.print(trackedStream([PDF_BYTES]).stream);
+      assert.deepEqual(mock.getJob(job.id).data, PDF_BYTES);
+      assert.deepEqual(printer.version, { major: 1, minor: 1 });
+    });
+
+    // When 2.0 gets HTTP 400 and 1.1 gets a different unusable Validate-Job HTTP
+    // status (405, 500, 501), 1.1 passed the version check so Print-Job uses 1.1.
+    for (const secondStatus of [405, 500, 501]) {
+      await withMockPrinter({ supportedVersions: ["1.1"] }, async (mock) => {
+        mock.nextResponse({ httpStatus: 400 });
+        mock.nextResponse({ httpStatus: secondStatus });
+        const printer = new Printer(mock.ippUrl);
+        const job = await printer.print(trackedStream([PDF_BYTES]).stream);
+        assert.deepEqual(mock.getJob(job.id).data, PDF_BYTES);
+        assert.deepEqual(printer.version, { major: 1, minor: 1 });
+        assert.deepEqual(
+          mock.requests.map((r) => [
+            r.decoded.operation,
+            `${r.decoded.version.major}.${r.decoded.version.minor}`,
+          ]),
+          [
+            [Operation.ValidateJob, "2.0"],
+            [Operation.ValidateJob, "1.1"],
+            [Operation.PrintJob, "1.1"],
+          ],
+        );
+      });
+    }
+  });
+
+  it("detects early response on 0-4 byte streams without documentFormat and avoids extra reader.read()", async () => {
+    for (const payload of [new Uint8Array(0), Uint8Array.from([1, 2, 3, 4])]) {
+      const { stream } = trackedStream(payload.byteLength > 0 ? [payload] : []);
+      const printer = new Printer("ipp://printer.local/ipp/print", {
+        fetch: async (_url, init) => {
+          if (init.body instanceof ArrayBuffer) return okResponse(init.body);
+          // Read only the IPP header and respond early before the document body finishes.
+          const reader = init.body.getReader();
+          const { value: head } = await reader.read();
+          return okResponse(head);
+        },
+      });
+      await assert.rejects(
+        () => printer.print(stream),
+        (err) =>
+          err instanceof IppError &&
+          /before the whole document was sent/.test(err.message),
+        `expected early response error for ${payload.byteLength}-byte stream`,
+      );
+    }
+
+    // Normal full drain of a 0-4 byte stream must not call reader.read() again after EOF.
+    for (const payload of [new Uint8Array(0), Uint8Array.from([1, 2, 3, 4])]) {
+      let readsAfterDone = 0;
+      let doneSeen = false;
+      let sentPayload = payload.byteLength === 0;
+      const customStream = {
+        getReader() {
+          return {
+            async read() {
+              if (doneSeen) {
+                readsAfterDone += 1;
+                return { done: true, value: undefined };
+              }
+              if (!sentPayload) {
+                sentPayload = true;
+                return { done: false, value: payload };
+              }
+              doneSeen = true;
+              return { done: true, value: undefined };
+            },
+            async cancel() {},
+          };
+        },
+      };
+      const received = [];
+      const printer = new Printer("ipp://printer.local/ipp/print", {
+        fetch: async (_url, init) => {
+          if (init.body instanceof ArrayBuffer) return okResponse(init.body);
+          const reader = init.body.getReader();
+          const { value: head } = await reader.read();
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            received.push(value);
+          }
+          return okResponse(head);
+        },
+      });
+      const job = await printer.print(customStream);
+      assert.equal(job.id, 7);
+      assert.equal(readsAfterDone, 0);
+      const total = received.reduce((n, c) => n + c.byteLength, 0);
+      assert.equal(total, payload.byteLength);
+    }
+
+    // End-to-end over real HTTP: 0-byte and 4-byte streams without documentFormat succeed.
+    await withMockPrinter(async (mock) => {
+      const printer = new Printer(mock.ippUrl);
+      for (const payload of [new Uint8Array(0), Uint8Array.from([1, 2, 3, 4])]) {
+        const { stream } = trackedStream(payload.byteLength > 0 ? [payload] : []);
+        const job = await printer.print(stream);
+        assert.deepEqual(mock.getJob(job.id).data, payload);
+        assert.equal(mock.getJob(job.id).documentFormat, "application/octet-stream");
+      }
+    });
+  });
+
   it("reports a job answered before the whole stream was sent, and cancels the stream", async () => {
     // Answers from the first bytes of a request, whatever is still to come.
     const server = http.createServer((req, res) => {

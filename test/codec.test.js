@@ -12,6 +12,7 @@ import {
   IPP_UNKNOWN,
   IPP_UNSUPPORTED,
   Operation,
+  Printer,
   StatusCode,
   ValueTag,
   decode,
@@ -1306,5 +1307,222 @@ describe("round-trips for every IPP syntax", () => {
     });
     assert.deepEqual(reencoded, wire);
     assert.deepEqual(decodeResponse(reencoded), decoded);
+  });
+
+  it("rejects fractional and non-integer attribute group delimiter tags", () => {
+    for (const badTag of [3.5, 1.5, 2.5, Number.NaN]) {
+      assert.throws(
+        () =>
+          encodeRequest({
+            operation: Operation.PrintJob,
+            groups: [
+              {
+                tag: badTag,
+                attributes: { "job-name": "bad" },
+              },
+            ],
+          }),
+        RangeError,
+        `expected encodeRequest to reject group tag ${badTag}`,
+      );
+      assert.throws(
+        () =>
+          encodeResponse({
+            statusCode: StatusCode.SuccessfulOk,
+            groups: [
+              {
+                tag: badTag,
+                attributes: { "status-message": "bad" },
+              },
+            ],
+          }),
+        RangeError,
+        `expected encodeResponse to reject group tag ${badTag}`,
+      );
+    }
+  });
+
+  it("encodes cross-realm plain objects, Uint8Array, and Date values", () => {
+    const xr = vm.runInNewContext(`({
+      range: { min: 1, max: 3 },
+      resolution: { x: 600, y: 600, units: "dpi" },
+      withLang: { lang: "en-us", value: "from-vm" },
+      mediaCol: {
+        "media-size": { "x-dimension": 21590, "y-dimension": 27940 },
+        "media-source": "main",
+      },
+      taggedKeyword: { tag: 0x44, value: "custom-mode" },
+      unknownVal: { tag: 0x5f, raw: new Uint8Array([0xde, 0xad]) },
+      customTaggedBytes: { tag: 0x5e, value: new Uint8Array([0x05, 0x06]) },
+      octet: new Uint8Array([0x01, 0x02, 0x03, 0x04]),
+      date: new Date("2026-07-19T14:25:36.700Z"),
+      unregisteredCol: { "x-member": 42 },
+      badMap: new Map(),
+      badU16: new Uint16Array([1, 2]),
+      badDv: new DataView(new ArrayBuffer(4)),
+      badAb: new ArrayBuffer(4),
+      badClass: new (class Custom {})(),
+      spoofDate: { [Symbol.toStringTag]: "Date", getTime() { return 0; } },
+      spoofU8: { [Symbol.toStringTag]: "Uint8Array", byteLength: 4 },
+    })`);
+
+    assert.equal(xr.octet instanceof Uint8Array, false);
+    assert.equal(xr.date instanceof Date, false);
+    assert.equal(Object.getPrototypeOf(xr.range) === Object.prototype, false);
+
+    const encoded = encodeRequest({
+      operation: Operation.PrintJob,
+      groups: [
+        {
+          tag: DelimiterTag.OperationAttributes,
+          attributes: {
+            "attributes-charset": "utf-8",
+            "attributes-natural-language": "en-us",
+            "printer-uri": "ipp://printer.local/ipp/print",
+            "job-name": xr.withLang,
+          },
+        },
+        {
+          tag: DelimiterTag.JobAttributes,
+          attributes: {
+            "page-ranges": xr.range,
+            "printer-resolution": xr.resolution,
+            "media-col": xr.mediaCol,
+            "job-password": xr.octet,
+            "x-date": xr.date,
+            "x-tagged": xr.taggedKeyword,
+            "x-unknown": xr.unknownVal,
+            "x-custom-bytes": xr.customTaggedBytes,
+            "x-col": xr.unregisteredCol,
+          },
+        },
+      ],
+    });
+
+    const decoded = decodeRequest(encoded);
+    assert.deepEqual(decoded.groups[0].attributes["job-name"], [
+      { lang: "en-us", value: "from-vm" },
+    ]);
+    const job = decoded.groups[1].attributes;
+    assert.deepEqual(job["page-ranges"], [{ min: 1, max: 3 }]);
+    assert.deepEqual(job["printer-resolution"], [
+      { x: 600, y: 600, units: "dpi" },
+    ]);
+    assert.deepEqual(job["media-col"], [
+      {
+        "media-size": [{ "x-dimension": [21590], "y-dimension": [27940] }],
+        "media-source": ["main"],
+      },
+    ]);
+    assert.deepEqual(job["job-password"], [
+      Uint8Array.from([0x01, 0x02, 0x03, 0x04]),
+    ]);
+    assert.equal(job["x-date"][0].toISOString(), "2026-07-19T14:25:36.700Z");
+    assert.deepEqual(job["x-tagged"], ["custom-mode"]);
+    assert.deepEqual(job["x-unknown"], [
+      { tag: 0x5f, raw: Uint8Array.from([0xde, 0xad]) },
+    ]);
+    assert.deepEqual(job["x-custom-bytes"], [
+      { tag: 0x5e, raw: Uint8Array.from([0x05, 0x06]) },
+    ]);
+    assert.deepEqual(job["x-col"], [{ "x-member": [42] }]);
+
+    // Cross-realm non-plain objects and spoofed tags are still rejected.
+    for (const bad of [
+      xr.badMap,
+      xr.badU16,
+      xr.badDv,
+      xr.badAb,
+      xr.badClass,
+    ]) {
+      assert.throws(
+        () =>
+          encodeRequest({
+            operation: Operation.PrintJob,
+            groups: [
+              { tag: DelimiterTag.JobAttributes, attributes: { "x-bad": bad } },
+            ],
+          }),
+        TypeError,
+      );
+    }
+    assert.throws(
+      () =>
+        encodeRequest({
+          operation: Operation.PrintJob,
+          groups: [
+            {
+              tag: DelimiterTag.PrinterAttributes,
+              attributes: { "printer-current-time": xr.spoofDate },
+            },
+          ],
+        }),
+      TypeError,
+    );
+    assert.throws(
+      () =>
+        encodeRequest({
+          operation: Operation.PrintJob,
+          groups: [
+            {
+              tag: DelimiterTag.JobAttributes,
+              attributes: { "job-password": xr.spoofU8 },
+            },
+          ],
+        }),
+      TypeError,
+    );
+  });
+
+  it("Printer.print accepts cross-realm plain objects, Uint8Array, and Date via enum resolution", async () => {
+    const xr = vm.runInNewContext(`({
+      pageRanges: { min: 1, max: 2 },
+      jobAttributes: {
+        "media-col": {
+          "media-size": { "x-dimension": 21590, "y-dimension": 27940 },
+          "media-source": "main",
+        },
+        "job-password": new Uint8Array([0xaa, 0xbb]),
+        "x-date": new Date("2026-07-19T14:25:36.700Z"),
+        "print-quality": "high",
+      },
+    })`);
+    let sent;
+    const printer = new Printer("ipp://printer.local/ipp/print", {
+      fetch: async (_url, init) => {
+        sent = decodeRequest(init.body);
+        const wire = encodeResponse({
+          requestId: sent.requestId,
+          statusCode: StatusCode.SuccessfulOk,
+          groups: [
+            {
+              tag: DelimiterTag.OperationAttributes,
+              attributes: {
+                "attributes-charset": "utf-8",
+                "attributes-natural-language": "en-us",
+              },
+            },
+            {
+              tag: DelimiterTag.JobAttributes,
+              attributes: { "job-id": 1, "job-state": 3 },
+            },
+          ],
+        });
+        return new Response(wire, {
+          status: 200,
+          headers: { "Content-Type": "application/ipp" },
+        });
+      },
+    });
+    const job = await printer.print(new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d]), {
+      pageRanges: xr.pageRanges,
+      jobAttributes: xr.jobAttributes,
+    });
+    assert.equal(job.id, 1);
+    const jobAttrs = sent.groups[1].attributes;
+    assert.deepEqual(jobAttrs["page-ranges"], [{ min: 1, max: 2 }]);
+    assert.deepEqual(jobAttrs["print-quality"], [5]);
+    assert.deepEqual(jobAttrs["job-password"], [Uint8Array.from([0xaa, 0xbb])]);
+    assert.equal(jobAttrs["x-date"][0].toISOString(), "2026-07-19T14:25:36.700Z");
   });
 });

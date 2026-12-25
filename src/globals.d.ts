@@ -102,13 +102,16 @@ interface ReadableStream<R = Uint8Array> {
 
 declare var ReadableStream: {
   prototype: ReadableStream;
-  new <R = Uint8Array>(source: {
-    pull?(controller: {
-      enqueue(chunk: R): void;
-      close(): void;
-    }): Promise<void> | void;
-    cancel?(reason?: unknown): Promise<void> | void;
-  }): ReadableStream<R>;
+  new <R = Uint8Array>(
+    source: {
+      pull?(controller: {
+        enqueue(chunk: R): void;
+        close(): void;
+      }): Promise<void> | void;
+      cancel?(reason?: unknown): Promise<void> | void;
+    },
+    strategy?: { readonly highWaterMark?: number },
+  ): ReadableStream<R>;
 };
 
 interface Blob {

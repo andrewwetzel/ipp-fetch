@@ -1,3 +1,4 @@
+import { isPlainRecord } from "./binary.ts";
 import { ValueTag } from "./tags.ts";
 import type {
   IppDecodedAttributes,
@@ -1039,9 +1040,7 @@ export function enumNames(attr: string): readonly string[] | undefined {
 function isDecodedCollection(
   value: IppDecodedValue,
 ): value is IppDecodedCollection {
-  if (typeof value !== "object" || value === null) return false;
-  const proto = Object.getPrototypeOf(value);
-  if (proto !== Object.prototype && proto !== null) return false;
+  if (!isPlainRecord(value)) return false;
   const vals = Object.values(value);
   return vals.every((v) => Array.isArray(v));
 }
@@ -1049,9 +1048,7 @@ function isDecodedCollection(
 function isDecodedTaggedInteger(
   value: IppDecodedValue,
 ): value is { readonly tag: number; readonly value: number } {
-  if (typeof value !== "object" || value === null) return false;
-  const proto = Object.getPrototypeOf(value);
-  if (proto !== Object.prototype && proto !== null) return false;
+  if (!isPlainRecord(value)) return false;
   const keys = Object.keys(value);
   return (
     keys.length === 2 &&
