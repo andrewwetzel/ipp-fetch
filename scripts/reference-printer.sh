@@ -198,6 +198,7 @@ stop_instance() {
 
 cmd_stop() {
   local caller="${1:-stop}"
+  local check_only="${2:-}"
   if [ ! -f "$STATE_FILE" ]; then
     return 0
   fi
@@ -222,6 +223,10 @@ cmd_stop() {
     esac
   fi
 
+  if [ "$check_only" = "check" ] && [ "$pid_alive" -eq 0 ]; then
+    return 0
+  fi
+
   if [ "$pid_alive" -eq 0 ]; then
     if is_valid_spool_dir "$spool" && [ -d "$spool" ]; then
       remove_spool_under_root "$spool" || true
@@ -237,6 +242,10 @@ cmd_stop() {
       echo "reference-printer.sh: refusing to stop; PID $pid in $STATE_FILE does not match ippeveprinter for $spool" >&2
     fi
     return 1
+  fi
+
+  if [ "$check_only" = "check" ]; then
+    return 0
   fi
 
   kill_verified_pid "$pid" "$spool" || true
@@ -373,6 +382,10 @@ fi
 if [ "$MODE" = "run" ] && [ "$#" -eq 0 ]; then
   echo "Usage: $0 -- <command...>" >&2
   exit 2
+fi
+
+if [ "$MODE" = "start" ] && [ -f "$STATE_FILE" ]; then
+  cmd_stop start check
 fi
 
 IPPEVEPRINTER="$(find_ippeveprinter || true)"

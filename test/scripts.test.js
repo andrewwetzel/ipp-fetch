@@ -24,6 +24,16 @@ function isPidAlive(pid) {
   }
 }
 
+function isExecutableFile(filePath) {
+  try {
+    if (!fs.statSync(filePath).isFile()) return false;
+    fs.accessSync(filePath, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function hasIppEvePrinter() {
   const fromPath = spawnSync("sh", ["-c", "command -v ippeveprinter"], {
     stdio: "ignore",
@@ -35,7 +45,7 @@ function hasIppEvePrinter() {
     "/usr/local/sbin/ippeveprinter",
     "/opt/homebrew/sbin/ippeveprinter",
   ]) {
-    if (fs.existsSync(p)) return true;
+    if (isExecutableFile(p)) return true;
   }
   return false;
 }
@@ -985,6 +995,134 @@ describe("scripts/reference-printer.sh safety guards", () => {
         [],
         `leaked spool dir after ${firstSig} + ${secondSig}`,
       );
+    }
+  });
+
+  it("stop and start state-file guards work when ippeveprinter is unavailable", async (t) => {
+    const { tmpRoot, stateFile, env } = createIsolatedTmpRoot(t);
+    const fakeRepo = path.join(tmpRoot, "repo");
+    const fakeScriptsDir = path.join(fakeRepo, "scripts");
+    const noBinScript = path.join(fakeScriptsDir, "reference-printer.sh");
+    fs.mkdirSync(fakeScriptsDir, { recursive: true });
+
+    const original = fs.readFileSync(SCRIPT_PATH, "utf8");
+    const finderPattern = /^find_ippeveprinter\(\) \{[\s\S]*?^\}/m;
+    assert.match(
+      original,
+      finderPattern,
+      "expected find_ippeveprinter() in scripts/reference-printer.sh",
+    );
+    fs.writeFileSync(
+      noBinScript,
+      original.replace(finderPattern, "find_ippeveprinter() {\n  return 1\n}"),
+    );
+    fs.chmodSync(noBinScript, 0o755);
+
+    const sleeper = spawn(
+      process.execPath,
+      ["-e", "setTimeout(() => {}, 30000)"],
+      { stdio: "ignore" },
+    );
+    assert.ok(sleeper.pid && isPidAlive(sleeper.pid));
+    t.after(() => {
+      try {
+        sleeper.kill("SIGKILL");
+      } catch {
+        // already exited
+      }
+    });
+
+    const fakeSpoolDir = fs.mkdtempSync(
+      path.join(tmpRoot, "ippeveprinter.fake-"),
+    );
+    const fakeSpoolMarker = path.join(fakeSpoolDir, "keep.txt");
+    fs.writeFileSync(fakeSpoolMarker, "keep\n");
+
+    // 1. Live unrelated PID: both stop and start refuse before looking for ippeveprinter
+    fs.writeFileSync(
+      stateFile,
+      `PID=${sleeper.pid}\nPORT=19999\nSPOOL_DIR=${fakeSpoolDir}\nIPP_REFERENCE_URL=ipp://127.0.0.1:19999/ipp/print\n`,
+    );
+    await assert.rejects(
+      () => execFileAsync(noBinScript, ["stop"], { env }),
+      (err) => {
+        assert.match(err.stderr, /refusing to stop/i);
+        return true;
+      },
+    );
+    await assert.rejects(
+      () => execFileAsync(noBinScript, ["start"], { env }),
+      (err) => {
+        assert.match(
+          err.stderr,
+          new RegExp(
+            `refusing to start: .* names live PID ${sleeper.pid}, which is not this printer; delete the file if no reference printer is running`,
+          ),
+        );
+        return true;
+      },
+    );
+    assert.equal(fs.existsSync(stateFile), true);
+    assert.equal(isPidAlive(sleeper.pid), true);
+    assert.equal(fs.existsSync(fakeSpoolMarker), true);
+
+    // 2. Dead PID: start reports missing ippeveprinter without mutating stale state;
+    //    stop cleans up the stale state file and valid spool directory
+    const deadChild = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
+    const deadPid = deadChild.pid;
+    assert.ok(deadPid && !isPidAlive(deadPid));
+    fs.writeFileSync(
+      stateFile,
+      `PID=${deadPid}\nPORT=19999\nSPOOL_DIR=${fakeSpoolDir}\nIPP_REFERENCE_URL=ipp://127.0.0.1:19999/ipp/print\n`,
+    );
+    await assert.rejects(
+      () => execFileAsync(noBinScript, ["start"], { env }),
+      (err) => {
+        assert.match(err.stderr, /ippeveprinter not found/i);
+        return true;
+      },
+    );
+    assert.equal(fs.existsSync(stateFile), true);
+    assert.equal(fs.existsSync(fakeSpoolMarker), true);
+
+    await execFileAsync(noBinScript, ["stop"], { env });
+    assert.equal(fs.existsSync(stateFile), false);
+    assert.equal(fs.existsSync(fakeSpoolDir), false);
+
+    // 3. No state file: start and run fail with missing ippeveprinter
+    for (const args of [["start"], ["--", "true"]]) {
+      await assert.rejects(
+        () => execFileAsync(noBinScript, args, { env }),
+        (err) => {
+          assert.match(err.stderr, /ippeveprinter not found/i);
+          return true;
+        },
+      );
+    }
+
+    // 4. Live verified printer: start with missing ippeveprinter leaves it running;
+    //    stop still stops it cleanly without needing ippeveprinter on PATH
+    if (hasIppEvePrinter()) {
+      const { stdout } = await execFileAsync(SCRIPT_PATH, ["start"], { env });
+      assert.match(stdout.trim(), /^ipp:\/\/127\.0\.0\.1:\d+\/ipp\/print$/);
+      const stateText = fs.readFileSync(stateFile, "utf8");
+      const printerPid = Number(/^PID=(\d+)$/m.exec(stateText)[1]);
+      assert.equal(isPidAlive(printerPid), true);
+
+      await assert.rejects(
+        () => execFileAsync(noBinScript, ["start"], { env }),
+        (err) => {
+          assert.match(err.stderr, /ippeveprinter not found/i);
+          return true;
+        },
+      );
+      assert.equal(isPidAlive(printerPid), true);
+      assert.equal(fs.existsSync(stateFile), true);
+
+      await execFileAsync(noBinScript, ["stop"], { env });
+      assert.equal(isPidAlive(printerPid), false);
+      assert.equal(fs.existsSync(stateFile), false);
+      assert.deepEqual(listSpoolDirs(tmpRoot), []);
     }
   });
 });
