@@ -193,7 +193,7 @@ export type IppDocumentData =
 export interface IppRequestOptions {
   readonly headers?: IppHeadersInit;
   readonly signal?: IppAbortSignal;
-  /** Milliseconds for the whole call. There is no default. */
+  /** Positive number of milliseconds for the whole call. Omit for no timeout. */
   readonly timeout?: number;
   /** IPP version for this call only. */
   readonly version?: IppVersionInput;
@@ -204,7 +204,7 @@ export interface PrinterOptions {
   /** Used instead of the global `fetch`, e.g. to trust a self-signed certificate. */
   readonly fetch?: IppFetch;
   readonly signal?: IppAbortSignal;
-  /** Milliseconds for each call. There is no default. */
+  /** Positive number of milliseconds for each call. Omit for no timeout. */
   readonly timeout?: number;
   /** IPP version to try first (default 2.0), before one the printer asks for. */
   readonly version?: IppVersionInput;
@@ -489,9 +489,9 @@ function parseVersion(input: IppVersionInput | undefined): IppVersion {
 
 function validateTimeout(timeout: number | undefined): number | undefined {
   if (timeout === undefined) return undefined;
-  if (typeof timeout !== "number" || !Number.isFinite(timeout) || timeout < 0) {
+  if (typeof timeout !== "number" || !Number.isFinite(timeout) || timeout <= 0) {
     throw new RangeError(
-      `Invalid timeout ${String(timeout)}: expected a non-negative finite number of milliseconds`,
+      `Invalid timeout ${String(timeout)}: expected a positive finite number of milliseconds; omit timeout for no timeout`,
     );
   }
   return timeout;
@@ -1279,12 +1279,35 @@ export class Printer {
         }
         return { "printer-uri": this.uri, "job-id": numericId };
       }
+      let parsed: URL;
       try {
-        new URL(id);
+        parsed = new URL(id);
       } catch {
         throw new TypeError(
-          `Invalid job identifier "${id}": expected a positive integer job-id or an absolute job URI`,
+          `Invalid job identifier "${id}": expected a positive integer job-id or an ipp:, ipps:, http:, or https: job URI`,
         );
+      }
+      const scheme = parsed.protocol;
+      if (
+        scheme !== "ipp:" &&
+        scheme !== "ipps:" &&
+        scheme !== "http:" &&
+        scheme !== "https:"
+      ) {
+        throw new TypeError(
+          `Unsupported job URI scheme "${scheme}": expected ipp:, ipps:, http:, or https:`,
+        );
+      }
+      if (scheme === "ipp:" || scheme === "ipps:") {
+        if (!parsed.href.startsWith(`${scheme}//`)) {
+          throw new TypeError(`Invalid ${scheme} job URI: missing authority ("//")`);
+        }
+        const httpScheme = scheme === "ipps:" ? "https:" : "http:";
+        try {
+          new URL(httpScheme + parsed.href.slice(scheme.length));
+        } catch {
+          throw new TypeError(`Invalid ${scheme} job URI "${id}"`);
+        }
       }
       return { "job-uri": id };
     }
@@ -1348,6 +1371,23 @@ export class Printer {
   private normalizeOperationGroups(
     groups: readonly IppAttributeGroupInput[],
   ): readonly IppAttributeGroupInput[] {
+    let opGroupIndex = -1;
+    for (let i = 0; i < groups.length; i++) {
+      if (groups[i]!.tag === DelimiterTag.OperationAttributes) {
+        if (opGroupIndex !== -1) {
+          throw new TypeError(
+            "IPP request may contain at most one OperationAttributes group (RFC 8010 §3.1.1)",
+          );
+        }
+        opGroupIndex = i;
+      }
+    }
+    if (opGroupIndex > 0) {
+      throw new TypeError(
+        "OperationAttributes group must be the first group in an IPP request (RFC 8010 §3.1.1)",
+      );
+    }
+
     const first = groups[0];
     if (first === undefined || first.tag !== DelimiterTag.OperationAttributes) {
       return [

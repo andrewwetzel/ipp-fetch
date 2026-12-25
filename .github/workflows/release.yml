@@ -1,0 +1,40 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  publish:
+    name: Publish to npm (OIDC)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Ensure npm supports trusted publishing (>= 11.5.1)
+        run: |
+          npm install -g 'npm@^11.5.1'
+          npm --version
+      - name: Verify tag matches package.json version
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const tag = process.env.GITHUB_REF_NAME;
+            if (tag !== "v" + pkg.version) {
+              console.error(`Tag ${tag} does not match package.json version ${pkg.version}`);
+              process.exit(1);
+            }
+          '
+      - run: npm ci
+      - run: npm run typecheck
+      - name: Publish with provenance via trusted publishing
+        # prepublishOnly runs npm test && npm run build before packing and publishing.
+        run: npm publish --provenance --access public

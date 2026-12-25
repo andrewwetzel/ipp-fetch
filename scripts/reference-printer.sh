@@ -263,7 +263,9 @@ wait_for_printer() {
   local ipp_url="$3"
   local log_file="$4"
 
-  node -e '
+  DEFER_SIGNALS=1
+  if [ -z "$PENDING_SIGNAL" ]; then
+    node -e '
     const [pidStr, httpUrl, ippUrl] = process.argv.slice(1);
     const pid = Number(pidStr);
     const enc = new TextEncoder();
@@ -331,7 +333,9 @@ wait_for_printer() {
     }
     poll();
   ' "$pid" "$http_url" "$ipp_url" </dev/null >/dev/null &
-  WAIT_PID=$!
+    WAIT_PID=$!
+  fi
+  flush_pending_signal
   local wait_rc=0
   wait "$WAIT_PID" || wait_rc=$?
   WAIT_PID=""
@@ -396,31 +400,97 @@ SPOOL_DIR=""
 PRINTER_PID=""
 WAIT_PID=""
 CMD_PID=""
+CMD_PGID=""
 TMP_STATE=""
 CLEANUP_ACTIVE=1
+DEFER_SIGNALS=0
+PENDING_SIGNAL=""
+EXIT_SIGNAL=""
+
+stop_command_group() {
+  local pgid="${1:-}"
+  local pid="${2:-}"
+  local sig="${3:-TERM}"
+  if [ -n "$pgid" ] && [ "$pgid" != "$$" ]; then
+    if kill -0 -- "-$pgid" 2>/dev/null; then
+      kill "-$sig" -- "-$pgid" 2>/dev/null || true
+      for _ in $(seq 1 15); do
+        if ! kill -0 -- "-$pgid" 2>/dev/null; then
+          break
+        fi
+        sleep 0.1
+      done
+      if [ "$sig" != "TERM" ] && kill -0 -- "-$pgid" 2>/dev/null; then
+        kill -TERM -- "-$pgid" 2>/dev/null || true
+        for _ in $(seq 1 15); do
+          if ! kill -0 -- "-$pgid" 2>/dev/null; then
+            break
+          fi
+          sleep 0.1
+        done
+      fi
+      if kill -0 -- "-$pgid" 2>/dev/null; then
+        kill -9 -- "-$pgid" 2>/dev/null || true
+      fi
+    fi
+  elif [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    kill "-$sig" "$pid" 2>/dev/null || true
+  fi
+  if [ -n "$pid" ]; then
+    wait "$pid" 2>/dev/null || true
+  fi
+}
 
 cleanup_on_exit() {
   if [ "$CLEANUP_ACTIVE" -eq 0 ]; then
     return 0
   fi
   CLEANUP_ACTIVE=0
+  trap '' INT TERM
   if [ -n "$WAIT_PID" ] && kill -0 "$WAIT_PID" 2>/dev/null; then
     kill "$WAIT_PID" 2>/dev/null || true
     wait "$WAIT_PID" 2>/dev/null || true
   fi
-  if [ -n "$CMD_PID" ] && kill -0 "$CMD_PID" 2>/dev/null; then
-    kill "$CMD_PID" 2>/dev/null || true
-    wait "$CMD_PID" 2>/dev/null || true
+  if [ -n "$CMD_PGID" ] || [ -n "$CMD_PID" ]; then
+    stop_command_group "$CMD_PGID" "$CMD_PID" "${EXIT_SIGNAL:-TERM}"
   fi
   if [ -n "$TMP_STATE" ] && [ -f "$TMP_STATE" ]; then
     rm -f "$TMP_STATE"
   fi
+  if [ -z "$PRINTER_PID" ] && [ -n "${!:-}" ] && is_matching_printer_pid "${!:-}" "$SPOOL_DIR"; then
+    PRINTER_PID="$!"
+  fi
   stop_instance "$PRINTER_PID" "$SPOOL_DIR"
 }
 
+handle_signal() {
+  local sig="$1"
+  if [ "$DEFER_SIGNALS" -eq 1 ]; then
+    if [ -z "$PENDING_SIGNAL" ]; then
+      PENDING_SIGNAL="$sig"
+    fi
+    return 0
+  fi
+  EXIT_SIGNAL="$sig"
+  cleanup_on_exit
+  if [ "$sig" = "INT" ]; then
+    exit 130
+  fi
+  exit 143
+}
+
+flush_pending_signal() {
+  DEFER_SIGNALS=0
+  if [ -n "$PENDING_SIGNAL" ]; then
+    local sig="$PENDING_SIGNAL"
+    PENDING_SIGNAL=""
+    handle_signal "$sig"
+  fi
+}
+
 trap 'cleanup_on_exit' EXIT
-trap 'cleanup_on_exit; exit 130' INT
-trap 'cleanup_on_exit; exit 143' TERM
+trap 'handle_signal INT' INT
+trap 'handle_signal TERM' TERM
 
 attempt=0
 while [ "$attempt" -lt 20 ]; do
@@ -442,21 +512,21 @@ LOG_FILE="$SPOOL_DIR/ippeveprinter.log"
 
 # Bind only to loopback via -n localhost (listens on 127.0.0.1 and ::1) and
 # disable DNS-SD/Avahi announcements with -r off so headless CI works cleanly.
-"$IPPEVEPRINTER" \
-  -r off \
-  -n localhost \
-  -p "$PORT" \
-  -d "$SPOOL_DIR" \
-  -2 \
-  -s 60,60 \
-  -f application/pdf,application/octet-stream,image/pwg-raster,image/jpeg \
-  "ipp-fetch-reference" \
-  >"$LOG_FILE" 2>&1 </dev/null &
-PRINTER_PID=$!
-
-trap 'cleanup_on_exit' EXIT
-trap 'cleanup_on_exit; exit 130' INT
-trap 'cleanup_on_exit; exit 143' TERM
+DEFER_SIGNALS=1
+if [ -z "$PENDING_SIGNAL" ]; then
+  "$IPPEVEPRINTER" \
+    -r off \
+    -n localhost \
+    -p "$PORT" \
+    -d "$SPOOL_DIR" \
+    -2 \
+    -s 60,60 \
+    -f application/pdf,application/octet-stream,image/pwg-raster,image/jpeg \
+    "ipp-fetch-reference" \
+    >"$LOG_FILE" 2>&1 </dev/null &
+  PRINTER_PID=$!
+fi
+flush_pending_signal
 
 if ! wait_for_printer "$PRINTER_PID" "$HTTP_URL" "$IPP_URL" "$LOG_FILE"; then
   exit 1
@@ -465,14 +535,22 @@ fi
 if [ "$MODE" = "run" ]; then
   export IPP_REFERENCE_URL="$IPP_URL"
   echo "IPP_REFERENCE_URL=$IPP_URL" >&2
-  (
-    trap - INT QUIT
-    exec "$@"
-  ) <&0 &
-  CMD_PID=$!
+  DEFER_SIGNALS=1
+  if [ -z "$PENDING_SIGNAL" ]; then
+    set -m
+    (
+      trap - INT QUIT
+      exec "$@"
+    ) <&0 &
+    CMD_PID=$!
+    set +m
+    CMD_PGID="$CMD_PID"
+  fi
+  flush_pending_signal
   run_rc=0
   wait "$CMD_PID" || run_rc=$?
   CMD_PID=""
+  CMD_PGID=""
   if [ "$run_rc" -ne 0 ] && [ -f "$LOG_FILE" ] && [ -s "$LOG_FILE" ]; then
     echo "--- ippeveprinter log ---" >&2
     cat "$LOG_FILE" >&2
@@ -487,10 +565,22 @@ TMP_STATE="$TMP_ROOT/.reference-printer.state.$$"
   printf 'SPOOL_DIR=%s\n' "$SPOOL_DIR"
   printf 'IPP_REFERENCE_URL=%s\n' "$IPP_URL"
 } > "$TMP_STATE"
-mv -f "$TMP_STATE" "$STATE_FILE"
-TMP_STATE=""
-
-CLEANUP_ACTIVE=0
-trap - EXIT INT TERM
+DEFER_SIGNALS=1
+if [ -z "$PENDING_SIGNAL" ]; then
+  mv -f "$TMP_STATE" "$STATE_FILE"
+  TMP_STATE=""
+  CLEANUP_ACTIVE=0
+  trap - EXIT INT TERM
+fi
+if [ "$CLEANUP_ACTIVE" -eq 1 ]; then
+  flush_pending_signal
+else
+  DEFER_SIGNALS=0
+  if [ -n "$PENDING_SIGNAL" ]; then
+    sig="$PENDING_SIGNAL"
+    PENDING_SIGNAL=""
+    kill "-$sig" "$$"
+  fi
+fi
 
 printf '%s\n' "$IPP_URL"

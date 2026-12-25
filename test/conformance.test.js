@@ -1102,7 +1102,7 @@ describe("IPP Everywhere & RFC 8011 conformance suite", () => {
         (err) => {
           assert.ok(err instanceof Error);
           assert.equal(err.name, "TimeoutError");
-          assert.match(err.message, /timeout|aborted/i);
+          assert.match(err.message, /time(d )?out|aborted/i);
           return true;
         },
       );

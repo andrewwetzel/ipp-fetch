@@ -62,6 +62,22 @@ async function listIppEvePrintersUnder(tmpRoot) {
   return matches;
 }
 
+async function listProcessesMatching(needle) {
+  const { stdout } = await execFileAsync("ps", ["-ww", "-eo", "pid=,args="]);
+  const matches = [];
+  for (const line of stdout.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (trimmed.includes(needle)) {
+      const pid = Number(trimmed.split(/\s+/, 1)[0]);
+      if (Number.isInteger(pid) && pid > 0 && pid !== process.pid) {
+        matches.push(pid);
+      }
+    }
+  }
+  return matches;
+}
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -697,6 +713,278 @@ describe("scripts/reference-printer.sh safety guards", () => {
           `expected ${args.join(" ")} with IPP_REFERENCE_TMP_DIR=${rootDir} to fail`,
         );
       }
+    }
+  });
+
+  it("TERM in the fork-to-PID window before PRINTER_PID=$! or CMD_PID=$! orphans nothing", async (t) => {
+    if (!hasIppEvePrinter()) {
+      t.skip("ippeveprinter is not installed");
+      return;
+    }
+
+    const { tmpRoot, env } = createIsolatedTmpRoot(t);
+    const original = fs.readFileSync(SCRIPT_PATH, "utf8");
+    const uniqueToken = `ipp-fork-win-${process.pid}-${Date.now()}`;
+    t.after(async () => {
+      try {
+        for (const pid of await listProcessesMatching(uniqueToken)) {
+          try {
+            process.kill(pid, "SIGKILL");
+          } catch {
+            // already exited
+          }
+        }
+      } catch {
+        // ignore cleanup ps error
+      }
+    });
+
+    const cases = [
+      {
+        label: "start before PRINTER_PID=$!",
+        target: "PRINTER_PID=$!",
+        args: ["start"],
+      },
+      {
+        label: "run before PRINTER_PID=$!",
+        target: "PRINTER_PID=$!",
+        args: ["--", "sh", "-c", `sleep 30 # ${uniqueToken}`],
+      },
+      {
+        label: "run before CMD_PID=$!",
+        target: "CMD_PID=$!",
+        args: ["--", "sh", "-c", `sleep 30 # ${uniqueToken}`],
+      },
+    ];
+
+    for (let i = 0; i < cases.length; i++) {
+      const { label, target, args } = cases[i];
+      const linePattern = new RegExp(`^([ \\t]*)(${target.replace(/\$/g, "\\$")})$`, "m");
+      assert.match(
+        original,
+        linePattern,
+        `expected ${target} in scripts/reference-printer.sh`,
+      );
+      const injected = original.replace(
+        linePattern,
+        (_match, indent, line) => `${indent}kill -TERM $$\n${indent}${line}`,
+      );
+
+      const fakeRepo = path.join(tmpRoot, `repo-${i}`);
+      const fakeScriptsDir = path.join(fakeRepo, "scripts");
+      const fakeScript = path.join(fakeScriptsDir, "reference-printer.sh");
+      fs.mkdirSync(fakeScriptsDir, { recursive: true });
+      fs.writeFileSync(fakeScript, injected);
+      fs.chmodSync(fakeScript, 0o755);
+
+      const caseRoot = path.join(tmpRoot, `root-${i}`);
+      const caseEnv = { ...env, IPP_REFERENCE_TMP_DIR: caseRoot };
+
+      const child = spawn(fakeScript, args, {
+        env: caseEnv,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stderr = "";
+      child.stderr.setEncoding("utf8");
+      child.stderr.on("data", (chunk) => {
+        stderr += chunk;
+      });
+      const { code, signal } = await new Promise((resolve) =>
+        child.once("exit", (exitCode, exitSignal) =>
+          resolve({ code: exitCode, signal: exitSignal }),
+        ),
+      );
+      assert.ok(
+        code === 143 || signal === "SIGTERM",
+        `expected SIGTERM exit (143/SIGTERM) on ${label}, got code=${code} signal=${signal} stderr=${stderr}`,
+      );
+      await sleep(200);
+
+      const leakedPrinters = await listIppEvePrintersUnder(caseRoot);
+      const leakedSpools = listSpoolDirs(caseRoot);
+      const leakedWrapped = await listProcessesMatching(uniqueToken);
+
+      assert.deepEqual(
+        leakedPrinters,
+        [],
+        `leaked ippeveprinter PID(s) on ${label}: ${leakedPrinters.join(", ")}`,
+      );
+      assert.deepEqual(
+        leakedSpools,
+        [],
+        `leaked spool dir(s) on ${label}: ${leakedSpools.join(", ")}`,
+      );
+      assert.deepEqual(
+        leakedWrapped,
+        [],
+        `leaked wrapped command PID(s) on ${label}: ${leakedWrapped.join(", ")}`,
+      );
+    }
+  });
+
+  it("SIGTERM or SIGINT to the script PID alone kills wrapped command grandchildren", async (t) => {
+    if (!hasIppEvePrinter()) {
+      t.skip("ippeveprinter is not installed");
+      return;
+    }
+
+    const { tmpRoot, env } = createIsolatedTmpRoot(t);
+    const trackedPids = [];
+    t.after(() => {
+      for (const pid of trackedPids) {
+        if (isPidAlive(pid)) {
+          try {
+            process.kill(pid, "SIGKILL");
+          } catch {
+            // already exited
+          }
+        }
+      }
+    });
+
+    for (const sig of ["SIGTERM", "SIGINT"]) {
+      const grandchildPidFile = path.join(tmpRoot, `grandchild-${sig}.pid`);
+      const child = spawn(
+        SCRIPT_PATH,
+        [
+          "--",
+          "sh",
+          "-c",
+          'sh -c "echo \\$\\$ > \\"$1\\"; exec sleep 30" _ "$1"',
+          "_",
+          grandchildPidFile,
+        ],
+        {
+          env,
+          detached: true,
+          stdio: "ignore",
+        },
+      );
+      const exitPromise = new Promise((resolve) => {
+        child.once("exit", (code, signal) => resolve({ code, signal }));
+      });
+
+      let grandchildPid = 0;
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline) {
+        if (fs.existsSync(grandchildPidFile)) {
+          const parsed = Number(
+            fs.readFileSync(grandchildPidFile, "utf8").trim(),
+          );
+          if (Number.isInteger(parsed) && parsed > 0) {
+            grandchildPid = parsed;
+            trackedPids.push(grandchildPid);
+            break;
+          }
+        }
+        await sleep(50);
+      }
+      assert.ok(
+        grandchildPid > 0,
+        `expected wrapped grandchild to record its PID (${sig})`,
+      );
+      assert.equal(isPidAlive(grandchildPid), true);
+
+      // Deliver signal to the script's PID only (not -child.pid).
+      process.kill(child.pid, sig);
+      await exitPromise;
+      await sleep(200);
+
+      assert.equal(
+        isPidAlive(grandchildPid),
+        false,
+        `wrapped grandchild PID ${grandchildPid} survived PID-only ${sig}`,
+      );
+      assert.deepEqual(await listIppEvePrintersUnder(tmpRoot), []);
+      assert.deepEqual(listSpoolDirs(tmpRoot), []);
+    }
+  });
+
+  it("a second TERM or INT during cleanup still stops ippeveprinter and removes the spool dir", async (t) => {
+    if (!hasIppEvePrinter()) {
+      t.skip("ippeveprinter is not installed");
+      return;
+    }
+
+    const { tmpRoot, env } = createIsolatedTmpRoot(t);
+    const trackedPids = [];
+    t.after(() => {
+      for (const pid of trackedPids) {
+        if (isPidAlive(pid)) {
+          try {
+            process.kill(pid, "SIGKILL");
+          } catch {
+            // already exited
+          }
+        }
+      }
+    });
+
+    for (const [firstSig, secondSig] of [
+      ["SIGTERM", "SIGTERM"],
+      ["SIGTERM", "SIGINT"],
+    ]) {
+      const pidFile = path.join(tmpRoot, `slow-${firstSig}-${secondSig}.pid`);
+      const child = spawn(
+        SCRIPT_PATH,
+        [
+          "--",
+          "sh",
+          "-c",
+          'trap "sleep 0.6; exit 0" TERM INT; echo $$ > "$1"; while true; do sleep 0.1; done',
+          "_",
+          pidFile,
+        ],
+        {
+          env,
+          detached: true,
+          stdio: "ignore",
+        },
+      );
+      const exitPromise = new Promise((resolve) => {
+        child.once("exit", (code, signal) => resolve({ code, signal }));
+      });
+
+      let wrappedPid = 0;
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline) {
+        if (fs.existsSync(pidFile)) {
+          const parsed = Number(fs.readFileSync(pidFile, "utf8").trim());
+          if (Number.isInteger(parsed) && parsed > 0) {
+            wrappedPid = parsed;
+            trackedPids.push(wrappedPid);
+            break;
+          }
+        }
+        await sleep(50);
+      }
+      assert.ok(wrappedPid > 0, "expected slow-exit command to record its PID");
+
+      // First signal starts cleanup_on_exit (blocked in stop_command_group);
+      // second signal arrives mid-cleanup and must not abort cleanup before stop_instance.
+      process.kill(child.pid, firstSig);
+      await sleep(150);
+      if (child.exitCode === null && child.signalCode === null) {
+        process.kill(child.pid, secondSig);
+      }
+      await exitPromise;
+      await sleep(150);
+
+      assert.equal(
+        isPidAlive(wrappedPid),
+        false,
+        `wrapped PID ${wrappedPid} survived ${firstSig} + ${secondSig}`,
+      );
+      assert.deepEqual(
+        await listIppEvePrintersUnder(tmpRoot),
+        [],
+        `leaked ippeveprinter after ${firstSig} + ${secondSig}`,
+      );
+      assert.deepEqual(
+        listSpoolDirs(tmpRoot),
+        [],
+        `leaked spool dir after ${firstSig} + ${secondSig}`,
+      );
     }
   });
 });

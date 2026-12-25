@@ -1860,13 +1860,50 @@ describe("Printer URL mapping, auth, headers, and transport", () => {
 
   it("dist/*.d.ts declares no ambient globals from src/globals.d.ts", () => {
     const distDir = fileURLToPath(new URL("../dist/", import.meta.url));
+    const globalsPath = fileURLToPath(
+      new URL("../src/globals.d.ts", import.meta.url),
+    );
     const dtsFiles = fs
       .readdirSync(distDir)
       .filter((name) => name.endsWith(".d.ts"));
     assert.ok(dtsFiles.length > 0, "expected generated dist/*.d.ts files");
 
-    const forbidden =
-      /\b(TextEncoder|TextDecoder|URL|AbortSignal|AbortController|Headers|ReadableStream|Blob|Response|Request|RequestInit|fetch)\b/g;
+    const globalsSource = fs
+      .readFileSync(globalsPath, "utf8")
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/\/\/[^\n]*/g, "");
+    const declaredNames = [
+      ...new Set(
+        [
+          ...globalsSource.matchAll(
+            /^\s*(?:declare\s+(?:var|let|const|function|class)|interface|type)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b/gm,
+          ),
+        ].map((match) => match[1]),
+      ),
+    ];
+    for (const expected of [
+      "TextDecoderOptions",
+      "TextDecodeOptions",
+      "ReadableStreamReadResult",
+      "ReadableStreamDefaultReader",
+      "setTimeout",
+      "clearTimeout",
+    ]) {
+      assert.ok(
+        declaredNames.includes(expected),
+        `expected src/globals.d.ts pattern to include ${expected}`,
+      );
+    }
+
+    const forbidden = new RegExp(`\\b(${declaredNames.join("|")})\\b`, "g");
+
+    for (const name of declaredNames) {
+      assert.deepEqual(
+        `export type Leak = ${name};`.match(forbidden),
+        [name],
+        `forbidden pattern must catch ${name}`,
+      );
+    }
 
     for (const file of dtsFiles) {
       const content = fs.readFileSync(path.join(distDir, file), "utf8");
@@ -1886,6 +1923,314 @@ describe("Printer URL mapping, auth, headers, and transport", () => {
         [],
         `${file} references globals declared only in src/globals.d.ts: ${matches.join(", ")}`,
       );
+    }
+  });
+
+  it("job and cancel accept only ipp:, ipps:, http:, and https: job-uri schemes", async () => {
+    const seenUris = [];
+    const printer = new Printer("ipp://printer.local/ipp/print", {
+      fetch: async (_url, init) => {
+        const decoded = decodeRequest(init.body);
+        seenUris.push(decoded.groups[0].attributes["job-uri"]?.[0]);
+        const wire = encodeResponse({
+          requestId: decoded.requestId,
+          statusCode: StatusCode.SuccessfulOk,
+          groups: [
+            okOpGroup(),
+            {
+              tag: DelimiterTag.JobAttributes,
+              attributes: { "job-id": 7, "job-state": JobState.Pending },
+            },
+          ],
+        });
+        return new Response(wire, {
+          status: 200,
+          headers: { "Content-Type": "application/ipp" },
+        });
+      },
+    });
+
+    for (const bad of [
+      "localhost:631",
+      "urn:uuid:12345678-1234-1234-1234-1234567890ab",
+      "ftp://printer.local/jobs/1",
+      "mailto:printer@example.com",
+      "ipp:jobs/1",
+      "ipps:jobs/1",
+      "ipp://",
+    ]) {
+      await assert.rejects(
+        () => printer.job(bad),
+        TypeError,
+        `expected job(${JSON.stringify(bad)}) to reject with TypeError`,
+      );
+      await assert.rejects(
+        () => printer.cancel(bad),
+        TypeError,
+        `expected cancel(${JSON.stringify(bad)}) to reject with TypeError`,
+      );
+    }
+    assert.equal(seenUris.length, 0);
+
+    const validUris = [
+      "ipp://printer.local/jobs/1",
+      "ipps://printer.local:631/jobs/2",
+      "http://printer.local:631/jobs/3",
+      "https://printer.local/jobs/4",
+    ];
+    for (const uri of validUris) {
+      await printer.job(uri);
+      await printer.cancel(uri);
+    }
+    assert.deepEqual(
+      seenUris,
+      validUris.flatMap((uri) => [uri, uri]),
+    );
+  });
+
+  it("execute rejects an OperationAttributes group that is not first or appears more than once", async () => {
+    let calls = 0;
+    const printer = new Printer("ipp://printer.local/ipp/print", {
+      fetch: async () => {
+        calls += 1;
+        throw new Error("should not send malformed group order");
+      },
+    });
+
+    await assert.rejects(
+      () =>
+        printer.execute(Operation.CreateJob, [
+          {
+            tag: DelimiterTag.JobAttributes,
+            attributes: { copies: 2 },
+          },
+          {
+            tag: DelimiterTag.OperationAttributes,
+            attributes: { "printer-uri": printer.uri },
+          },
+        ]),
+      TypeError,
+    );
+
+    await assert.rejects(
+      () =>
+        printer.execute(Operation.CreateJob, [
+          {
+            tag: DelimiterTag.OperationAttributes,
+            attributes: { "printer-uri": printer.uri },
+          },
+          {
+            tag: DelimiterTag.JobAttributes,
+            attributes: { copies: 2 },
+          },
+          {
+            tag: DelimiterTag.OperationAttributes,
+            attributes: { "job-name": "dup" },
+          },
+        ]),
+      TypeError,
+    );
+
+    assert.equal(calls, 0);
+  });
+
+  it("rejects timeout: 0 with a RangeError explaining to omit timeout for no timeout", async () => {
+    assert.throws(
+      () => new Printer("ipp://printer.local/ipp/print", { timeout: 0 }),
+      (err) => err instanceof RangeError && /omit/i.test(err.message),
+    );
+    assert.throws(
+      () => new Printer("ipp://printer.local/ipp/print", { timeout: -10 }),
+      RangeError,
+    );
+
+    let calls = 0;
+    const printer = new Printer("ipp://printer.local/ipp/print", {
+      fetch: async () => {
+        calls += 1;
+        throw new Error("should not run with timeout: 0");
+      },
+    });
+    await assert.rejects(
+      () => printer.attributes({ timeout: 0 }),
+      (err) => err instanceof RangeError && /omit/i.test(err.message),
+    );
+    await assert.rejects(
+      () => printer.print(PDF_BYTES, { timeout: 0 }),
+      (err) => err instanceof RangeError && /omit/i.test(err.message),
+    );
+    assert.equal(calls, 0);
+  });
+
+  it("leaves 0 abort listeners and 0 timers after success, HTTP error, redirect loop, and abort", async () => {
+    function createCountingSignal() {
+      const listeners = new Set();
+      return {
+        aborted: false,
+        reason: undefined,
+        added: 0,
+        removed: 0,
+        get activeListeners() {
+          return listeners.size;
+        },
+        addEventListener(_type, listener) {
+          this.added += 1;
+          listeners.add(listener);
+        },
+        removeEventListener(_type, listener) {
+          this.removed += 1;
+          listeners.delete(listener);
+        },
+        abort(reason) {
+          this.aborted = true;
+          this.reason = reason;
+          for (const fn of [...listeners]) {
+            listeners.delete(fn);
+            fn();
+          }
+        },
+      };
+    }
+
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const activeTimers = new Set();
+    let timersStarted = 0;
+
+    globalThis.setTimeout = (fn, ms, ...args) => {
+      timersStarted += 1;
+      const id = origSetTimeout(
+        (...cbArgs) => {
+          activeTimers.delete(id);
+          fn(...cbArgs);
+        },
+        ms,
+        ...args,
+      );
+      activeTimers.add(id);
+      return id;
+    };
+    globalThis.clearTimeout = (id) => {
+      activeTimers.delete(id);
+      return origClearTimeout(id);
+    };
+
+    try {
+      let mode = "ok";
+      const printerSignal = createCountingSignal();
+      const printer = new Printer("ipp://printer.local/ipp/print", {
+        signal: printerSignal,
+        timeout: 5_000,
+        fetch: async (_url, init) => {
+          if (mode === "ok") {
+            const decoded = decodeRequest(init.body);
+            return new Response(
+              encodeResponse({
+                requestId: decoded.requestId,
+                statusCode: StatusCode.SuccessfulOk,
+                groups: [
+                  okOpGroup(),
+                  {
+                    tag: DelimiterTag.PrinterAttributes,
+                    attributes: { "printer-state": PrinterState.Idle },
+                  },
+                ],
+              }),
+              { status: 200, headers: { "Content-Type": "application/ipp" } },
+            );
+          }
+          if (mode === "http-error") {
+            return new Response("down", { status: 503 });
+          }
+          if (mode === "redirect-loop") {
+            return new Response(null, {
+              status: 301,
+              headers: { Location: "/ipp/print" },
+            });
+          }
+          // mode === "abort": wait forever unless signal aborts
+          return new Promise(() => {});
+        },
+      });
+
+      // 1. Success
+      const callSig1 = createCountingSignal();
+      const ok = await printer.attributes({ signal: callSig1, timeout: 5_000 });
+      assert.equal(ok.state, PrinterState.Idle);
+      assert.ok(printerSignal.added >= 1 && callSig1.added >= 1);
+      assert.ok(timersStarted >= 1);
+      assert.equal(printerSignal.activeListeners, 0);
+      assert.equal(callSig1.activeListeners, 0);
+      assert.equal(activeTimers.size, 0);
+
+      // 2. HTTP error
+      mode = "http-error";
+      const callSig2 = createCountingSignal();
+      await assert.rejects(
+        () => printer.attributes({ signal: callSig2, timeout: 5_000 }),
+        (err) => err instanceof IppHttpError && err.status === 503,
+      );
+      assert.equal(printerSignal.activeListeners, 0);
+      assert.equal(callSig2.activeListeners, 0);
+      assert.equal(activeTimers.size, 0);
+
+      // 3. Redirect loop
+      mode = "redirect-loop";
+      const callSig3 = createCountingSignal();
+      await assert.rejects(
+        () => printer.attributes({ signal: callSig3, timeout: 5_000 }),
+        (err) => err instanceof IppHttpError && /Too many redirects/i.test(err.message),
+      );
+      assert.equal(printerSignal.activeListeners, 0);
+      assert.equal(callSig3.activeListeners, 0);
+      assert.equal(activeTimers.size, 0);
+
+      // 4. Timeout firing
+      mode = "abort";
+      const callSigTimeout = createCountingSignal();
+      await assert.rejects(
+        () => printer.attributes({ signal: callSigTimeout, timeout: 15 }),
+        (err) => err instanceof Error && err.name === "TimeoutError",
+      );
+      assert.equal(printerSignal.activeListeners, 0);
+      assert.equal(callSigTimeout.activeListeners, 0);
+      assert.equal(activeTimers.size, 0);
+
+      // 5. Abort (call signal aborts in-flight)
+      const callSig4 = createCountingSignal();
+      const abortErr = new Error("canceled by caller");
+      const pendingCallAbort = printer.attributes({
+        signal: callSig4,
+        timeout: 5_000,
+      });
+      queueMicrotask(() => callSig4.abort(abortErr));
+      await assert.rejects(
+        () => pendingCallAbort,
+        (err) => err === abortErr,
+      );
+      assert.equal(printerSignal.activeListeners, 0);
+      assert.equal(callSig4.activeListeners, 0);
+      assert.equal(activeTimers.size, 0);
+
+      // 6. Abort (printer signal aborts in-flight)
+      const callSig5 = createCountingSignal();
+      const printerAbortErr = new Error("printer shutdown");
+      const pendingPrinterAbort = printer.attributes({
+        signal: callSig5,
+        timeout: 5_000,
+      });
+      queueMicrotask(() => printerSignal.abort(printerAbortErr));
+      await assert.rejects(
+        () => pendingPrinterAbort,
+        (err) => err === printerAbortErr,
+      );
+      assert.equal(printerSignal.activeListeners, 0);
+      assert.equal(callSig5.activeListeners, 0);
+      assert.equal(activeTimers.size, 0);
+    } finally {
+      for (const id of activeTimers) origClearTimeout(id);
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
     }
   });
 });

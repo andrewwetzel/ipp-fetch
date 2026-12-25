@@ -1,9 +1,33 @@
 {
   "name": "ipp-fetch",
-  "version": "0.1.0-dev",
+  "version": "0.1.0",
   "description": "Zero-dependency TypeScript IPP/2.0 client over fetch",
   "type": "module",
+  "sideEffects": false,
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/andrewwetzel/ipp-fetch.git"
+  },
+  "homepage": "https://github.com/andrewwetzel/ipp-fetch#readme",
+  "bugs": {
+    "url": "https://github.com/andrewwetzel/ipp-fetch/issues"
+  },
+  "keywords": [
+    "ipp",
+    "ipp-2.0",
+    "printing",
+    "printer",
+    "fetch",
+    "typescript",
+    "cloudflare-workers",
+    "deno",
+    "bun",
+    "cups"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -12,14 +36,17 @@
   },
   "files": [
     "dist",
+    "README.md",
     "LICENSE",
-    "README.md"
+    "CHANGELOG.md"
   ],
   "scripts": {
     "build": "tsc -p .",
     "fuzz": "tsc -p . && node --test test/fuzz.test.js",
     "prepack": "npm run build",
-    "test": "tsc -p . && node --test 'test/*.test.js'",
+    "prepublishOnly": "npm test && npm run build",
+    "test": "tsc -p . && node --test test/*.test.js",
+    "test:coverage": "tsc -p . && node --test --experimental-test-coverage --test-coverage-include='dist/*.js' test/*.test.js",
     "typecheck": "tsc -p . --noEmit"
   },
   "devDependencies": {
